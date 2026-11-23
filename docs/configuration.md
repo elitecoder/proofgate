@@ -96,8 +96,13 @@ seconds, or a reply with no valid JSON verdict exits `2`.
 To hold the check to your standing rules, such as which branch to target or how to
 test, keep them in plain-text files and pass each with `--rules <file>`. The judge
 treats a broken rule as a failed check. There's no `config.json` key for rules
-files. See the [ready check](architecture.md#ready-check) for what it checks,
-including the `analysis` kind and which paths count as production files.
+files. To have the check hold work to the bar you actually use, pass a JSON-lines file of
+your past decisions with `--precedents <file>`, one
+`{"outcome": "accepted" | "sent_back", "summary": "<one or two plain lines>"}` per
+line. Like rules, it has no `config.json` key. See the
+[ready check](architecture.md#ready-check) for what it checks, including the
+`analysis` kind, which paths count as production files, and how it shows the judge
+the change itself.
 
 ## The command gatekeeper
 

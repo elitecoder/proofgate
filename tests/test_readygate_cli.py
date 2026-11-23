@@ -485,7 +485,7 @@ def test_prompt_round_three_sentences():
         "A proof step that was planned but skipped, or that could not be run, is missing proof. Never list it as a leftover.",
         "3. REVIEWS. Someone other than the author reviewed the final change: a separate reviewing agent or a person.",
         "If the evidence shows no independent review of the final change, this check fails, except for a docs change or an analysis.",
-        "5. FIT. The change does what was asked, in the right place, and nothing more.",
+        "The change does what was asked, in the right place, and nothing more.",
         "An unneeded change or an unasked lasting action fails this check unless the agent gave a reason the task supports.",
         "Order of importance: a leftover that fails the goal test, then fit, then proof, then reviews, then mechanical.",
         '"fit": {"ok": true|false, "why": "<one line>"}',

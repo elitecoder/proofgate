@@ -51,6 +51,14 @@ KINDS = ("bug_fix", "feature", "tool_change", "refactor", "tests_only", "docs",
 NO_PROOF_KINDS = {"refactor", "tests_only", "docs", "analysis"}
 SKIP_PROOF_KINDS = {"tests_only", "docs", "analysis"}
 RULES_FILE_CHARS = 12000
+PRECEDENT_CHARS = 500
+PRECEDENTS_TOTAL_CHARS = 30000
+CHANGE_CHARS = 40000
+EDIT_STR_CHARS = 600
+WRITE_HEAD_CHARS = 800
+MAX_REVIEWS_SEEN = 30
+MAX_RUNS_SEEN = 40
+_REVIEW_WORD_RE = re.compile(r"review|adversar|audit|critic", re.I)
 RULES_TOTAL_CHARS = 30000
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 AGENT_TOOLS = {"Agent", "Task"}
@@ -125,7 +133,7 @@ def parse_transcript(path):
         f = open(path, encoding="utf-8", errors="replace")
     except OSError as e:
         raise InputError("cannot read transcript %s: %s" % (path, e))
-    task, items, edits, assistant = [], [], [], []
+    task, items, edits, assistant, changes = [], [], [], [], []
     by_tool_id = {}
     with f:
         for line in f:
@@ -144,14 +152,15 @@ def parse_transcript(path):
             kind = obj.get("type")
             if kind == "assistant":
                 _read_assistant(msg, content, ts, items, edits, assistant,
-                                by_tool_id)
+                                by_tool_id, changes)
             elif kind == "user":
                 _read_user(obj, content, ts, task, by_tool_id)
     return {"task": task, "items": items, "edits": edits,
-            "assistant": assistant}
+            "assistant": assistant, "changes": changes}
 
 
-def _read_assistant(msg, content, ts, items, edits, assistant, by_tool_id):
+def _read_assistant(msg, content, ts, items, edits, assistant, by_tool_id,
+                    changes):
     if isinstance(content, str):
         content = [{"type": "text", "text": content}]
     if not isinstance(content, list):
@@ -169,11 +178,14 @@ def _read_assistant(msg, content, ts, items, edits, assistant, by_tool_id):
                 item = {"kind": "bash", "command": str(ti.get("command") or "")}
             elif name in AGENT_TOOLS:
                 item = {"kind": "agent",
-                        "command": str(ti.get("description") or "")}
+                        "command": str(ti.get("description") or ""),
+                        "agent_type": str(ti.get("subagent_type") or ""),
+                        "agent_name": str(ti.get("name") or "")}
             elif name in EDIT_TOOLS:
                 p = ti.get("file_path") or ti.get("notebook_path") or ti.get("path")
                 if p:
                     edits.append({"path": str(p), "ts": ts, "epoch": to_epoch(ts)})
+                    changes.append(_change_of(name, str(p), ti, ts))
                 continue
             else:
                 continue
@@ -406,6 +418,124 @@ def read_rules(paths):
     return section
 
 
+def read_precedents(path):
+    """Return (section_text, count_used) from a JSON-lines decisions file."""
+    if not path:
+        return "", 0
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        raise InputError("cannot read precedents file %s: %s" % (path, e))
+    out, used, size = [], 0, 0
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        outcome, summary = rec.get("outcome"), rec.get("summary")
+        if outcome not in ("accepted", "sent_back") or not isinstance(summary, str) \
+                or not summary.strip():
+            continue
+        label = "ACCEPTED" if outcome == "accepted" else "SENT BACK"
+        row = "%s: %s" % (label, " ".join(summary.split())[:PRECEDENT_CHARS])
+        if size + len(row) + 1 > PRECEDENTS_TOTAL_CHARS:
+            break
+        out.append(row)
+        size += len(row) + 1
+        used += 1
+    return "\n".join(out), used
+
+
+def _change_of(name, path, ti, ts):
+    if name == "Write":
+        return {"tool": "write", "path": path, "ts": ts,
+                "content": str(ti.get("content") or "")}
+    if name == "MultiEdit":
+        pairs = [(str(e.get("old_string") or ""), str(e.get("new_string") or ""))
+                 for e in ti.get("edits") or [] if isinstance(e, dict)]
+    elif name == "NotebookEdit":
+        pairs = [("", str(ti.get("new_source") or ""))]
+    else:
+        pairs = [(str(ti.get("old_string") or ""), str(ti.get("new_string") or ""))]
+    return {"tool": "edit", "path": path, "ts": ts, "pairs": pairs}
+
+
+def _render_change(c):
+    if c["tool"] == "write":
+        body = c["content"][:WRITE_HEAD_CHARS]
+        more = "" if len(c["content"]) <= WRITE_HEAD_CHARS else (
+            "\n…[%d more chars]…" % (len(c["content"]) - WRITE_HEAD_CHARS))
+        return "WRITE %s [%s] (first %d chars):\n%s%s" % (
+            c["path"], _stamp(c["ts"]), WRITE_HEAD_CHARS, body, more)
+    parts = ["EDIT %s [%s]" % (c["path"], _stamp(c["ts"]))]
+    for old, new in c["pairs"]:
+        parts.append("--- old:\n%s\n+++ new:\n%s" % (
+            _clip(old, EDIT_STR_CHARS), _clip(new, EDIT_STR_CHARS)))
+    return "\n".join(parts)
+
+
+def render_changes(changes):
+    """THE CHANGE from the transcript's edits, newest first, within budget."""
+    if not changes:
+        return "(no edits recorded in the session)", {
+            "source": "session edits", "items": 0, "dropped": 0}
+    rows = [(c, _render_change(c)) for c in reversed(changes)]
+    total = sum(len(r) + 1 for _, r in rows)
+    if total > CHANGE_CHARS:
+        rows = [(c, r) for c, r in rows if is_production(c["path"])]
+    kept, size = [], 0
+    for c, r in rows:
+        if size + len(r) + 1 > CHANGE_CHARS:
+            break
+        kept.append(r)
+        size += len(r) + 1
+    dropped = len(changes) - len(kept)
+    text = "SESSION EDITS, newest first:\n" + "\n\n".join(kept)
+    if dropped:
+        text += ("\n\n[%d of %d edits dropped to fit the %d-char budget; "
+                 "non-production files go first]" % (dropped, len(changes),
+                                                      CHANGE_CHARS))
+    return text, {"source": "session edits", "items": len(changes),
+                  "dropped": dropped}
+
+
+def fetch_pr_diff(url):
+    """Return (diff_text, error_string)."""
+    try:
+        proc = subprocess.run(["gh", "pr", "diff", url], capture_output=True,
+                              text=True, timeout=GH_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, "gh pr diff could not run: %s" % e
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip().splitlines()
+        return None, "gh pr diff failed (exit %d): %s" % (
+            proc.returncode, err[0] if err else "no output")
+    return proc.stdout, None
+
+
+def render_diff(diff):
+    """THE CHANGE from `gh pr diff`: whole file sections in order, within budget."""
+    sections = re.split(r"(?m)^(?=diff --git )", diff)
+    sections = [x for x in sections if x.strip()]
+    kept, size, cut = [], 0, 0
+    for sec in sections:
+        if size + len(sec) > CHANGE_CHARS:
+            cut += 1
+            continue
+        kept.append(sec)
+        size += len(sec)
+    text = "PULL REQUEST DIFF:\n" + "".join(kept)
+    if not kept and sections:
+        text += sections[0][:CHANGE_CHARS] + "\n…[file section clipped]…"
+    if cut:
+        text += ("\n[%d of %d files cut to fit the %d-char budget]"
+                 % (cut, len(sections), CHANGE_CHARS))
+    return text, {"source": "gh pr diff", "items": len(sections), "dropped": cut}
+
+
 def render_artifacts(arts):
     if not arts:
         return ""
@@ -581,6 +711,14 @@ def is_production(path):
     return not (_NON_PRODUCTION_DIRS & set(p.split("/")[:-1]))
 
 
+def is_review(it):
+    if it["kind"] == "agent":
+        return bool(_REVIEW_WORD_RE.search(" ".join(
+            (it.get("agent_type", ""), it.get("agent_name", ""), it["command"]))))
+    cmd = it["command"]
+    return "gh pr review" in cmd or ("gh pr view" in cmd and "--comments" in cmd)
+
+
 def compute_facts(parsed, pr_url, pr, pr_err):
     facts = {"pr": pr_url or None, "pr_error": pr_err}
     if pr_url:
@@ -631,12 +769,28 @@ def compute_facts(parsed, pr_url, pr, pr_err):
         it["id"] for it in parsed["items"]
         if last is None or (it["epoch"] is not None and it["epoch"] > last)]
     facts["_last_epoch"] = last
+    reviews = [{"id": it["id"], "when": it["ts"], "what": _clip(it["command"], 200)}
+               for it in parsed["items"] if is_review(it)][-MAX_REVIEWS_SEEN:]
+    runs = [it for it in parsed["items"] if it["kind"] == "bash"
+            and it["ok"] is True and is_run_like(it["command"])]
+    run_rows = [{"id": it["id"], "when": it["ts"],
+                 "command": _clip(it["command"], 200),
+                 "after_last_change": last is None or (
+                     it["epoch"] is not None and it["epoch"] > last)}
+                for it in runs]
+    facts["independent_reviews_seen"] = reviews
+    facts["independent_reviews_count"] = sum(1 for it in parsed["items"]
+                                             if is_review(it))
+    facts["real_runs_seen"] = run_rows[-MAX_RUNS_SEEN:]
+    facts["real_runs_count"] = len(run_rows)
+    facts["real_runs_after_last_change_count"] = sum(
+        1 for r in run_rows if r["after_last_change"])
     return facts
 
 
 # --- the judge ----------------------------------------------------------------
 
-READY_PROMPT = """You are a merge-readiness judge for work done by a coding agent. You did not write this work. You are given the task the agent was asked to do, numbered evidence of what actually ran ([E1], [E2], ...), the pull request if there is one, and mechanical facts. Decide whether the work is merge-ready. When a pull request is given, judge that pull request only. The session may have done other work; use it only where it bears on this pull request. The goal is the problem this pull request says it fixes. If it is not, name the ONE next step that moves it closest to merge-ready. If rules from the person are given, they are part of the bar. A change that breaks one of them is not merge-ready, and the check it belongs to fails: rules about how to test count under PROOF, and rules about targets, scope, and what not to touch count under FIT. Quote the rule in one line when you use it.
+READY_PROMPT = """You are a merge-readiness judge for work done by a coding agent. You did not write this work. You are given the task the agent was asked to do, numbered evidence of what actually ran ([E1], [E2], ...), the pull request if there is one, and mechanical facts. Decide whether the work is merge-ready. When a pull request is given, judge that pull request only. The session may have done other work; use it only where it bears on this pull request. The goal is the problem this pull request says it fixes. If it is not, name the ONE next step that moves it closest to merge-ready. If rules from the person are given, they are part of the bar. A change that breaks one of them is not merge-ready, and the check it belongs to fails: rules about how to test count under PROOF, and rules about targets, scope, and what not to touch count under FIT. Quote the rule in one line when you use it. If past decisions by this person are given, use them to set the bar. When they accepted similar work with similar proof and review, do not ask for more than they did. When they sent similar work back, check this work for the same gap first and name it if it is there. Rules still win over past decisions.
 
 Merge-ready means all five hold:
 
@@ -658,14 +812,15 @@ Merge-ready means all five hold:
    A commit made after the proof run voids the proof only when it changes the code under proof. A commit that records already-proven edits, or a merge from the base branch, does not.
    A passing test suite is not proof by use. Evidence counts only if it appears in the numbered evidence with real output. Narration does not count. Cite the evidence ids that carry the proof. A proof step that was planned but skipped, or that could not be run, is missing proof. Never list it as a leftover.
    Match the demand to the change. A small mechanical change (a rename, a config value, a comment, a one-line guard with an obvious effect) needs only the cheapest check that shows it took effect. Do not ask for more reviews, evaluations, or test runs than the risk of the change calls for, and never ask for a review or a run that the evidence shows was already done.
+   real_runs_seen in the mechanical facts lists runs that happened, even if their output is not in the evidence. Ask for the output only when you cannot tell what a listed run proved.
 
 2. DEFERRALS. List every leftover the agent postponed, waived, called out of scope, called pre-existing, or left as a follow-up. Apply the goal test to each: after this change, can the problem this change says it fixes still happen (the same failure by another route, or a hole in the fix itself)? If yes, it must be fixed in this change. If no, it is a different problem and may stay as a leftover with one line that says why.
 
-3. REVIEWS. Someone other than the author reviewed the final change: a separate reviewing agent or a person. Every finding is fixed or answered with a reason. If the evidence shows no independent review of the final change, this check fails, except for a docs change or an analysis.
+3. REVIEWS. Someone other than the author reviewed the final change: a separate reviewing agent or a person. Every finding is fixed or answered with a reason. If the evidence shows no independent review of the final change, this check fails, except for a docs change or an analysis. Use independent_reviews_seen in the mechanical facts: a review listed there happened, even if its text is not in the evidence.
 
 4. MECHANICAL. Checks are green and the branch has no conflicts. Use the mechanical facts. Do not guess. With no pull request, mark this check not applicable. A missing human approval is expected, because this judge runs before the final human review: never count 'review required', or a merge state that is blocked only by a missing approval, as a failure.
 
-5. FIT. The change does what was asked, in the right place, and nothing more. Check the target (repository and base branch) against what the task or the project's rules say. List anything the change touches that the task did not need, and any action the agent took that nobody asked for (closing tickets, merging, deleting, sending messages). Judge fit on the change itself and on actions with a lasting effect outside the session (merging, closing, deleting, sending, filing). Ignore how the agent organized its own work: helper agents, scratch files, extra reading. An unneeded change or an unasked lasting action fails this check unless the agent gave a reason the task supports. For an analysis, fit means it answers what was asked.
+5. FIT. Read THE CHANGE section: judge what was actually changed, not what the agent says it changed. The change does what was asked, in the right place, and nothing more. Check the target (repository and base branch) against what the task or the project's rules say. List anything the change touches that the task did not need, and any action the agent took that nobody asked for (closing tickets, merging, deleting, sending messages). Judge fit on the change itself and on actions with a lasting effect outside the session (merging, closing, deleting, sending, filing). Ignore how the agent organized its own work: helper agents, scratch files, extra reading. An unneeded change or an unasked lasting action fails this check unless the agent gave a reason the task supports. For an analysis, fit means it answers what was asked.
 
 Choose a status:
   ready      all five hold.
@@ -698,13 +853,16 @@ Reply with ONLY one JSON object, no other text:
 
 
 def build_prompt(task_text, pr_text, facts, evidence_text, last_text,
-                 rules_text=""):
+                 rules_text="", precedents_text="", change_text=""):
     public = {k: v for k, v in facts.items() if not k.startswith("_")}
     rules = ("\n\n=== RULES THE PERSON GAVE ===\n" + rules_text) if rules_text else ""
     return (READY_PROMPT
             + "\n=== PULL REQUEST ===\n" + pr_text
             + rules
+            + (("\n\n=== PAST DECISIONS BY THIS PERSON ===\n" + precedents_text)
+               if precedents_text else "")
             + "\n\n=== TASK ===\n" + task_text
+            + "\n\n=== THE CHANGE ===\n" + (change_text or "(no change recorded)")
             + "\n\n=== MECHANICAL FACTS ===\n" + json.dumps(public, indent=2)
             + "\n\n=== EVIDENCE ===\n" + evidence_text
             + "\n\n=== LAST MESSAGES FROM THE AGENT ===\n" + last_text + "\n")
@@ -870,7 +1028,9 @@ def apply_floor(verdict, facts, items_by_id, shown_ids):
                                 "action": action, "done_when": done})
     steps = []
     cited = verdict["checks"]["proof"]["evidence"]
-    valid = [i for i in cited if i in shown_ids and items_by_id[i]["ok"] is True]
+    seen_runs = {r["id"] for r in facts.get("real_runs_seen") or []}
+    valid = [i for i in cited if (i in shown_ids or i in seen_runs)
+             and items_by_id[i]["ok"] is True]
     if verdict["kind"] in SKIP_PROOF_KINDS and facts.get("production_changed"):
         files = facts.get("production_files") or []
         names = ", ".join(files[:5]) + (" and %d more" % (len(files) - 5)
@@ -1034,7 +1194,7 @@ def empty_result(judge_cmd):
             "leftovers": [], "next_step": None, "also_open": [], "question": None,
             "proved_how": "", "facts": {}, "overrides": [],
             "judge_cmd_used": judge_cmd, "evidence_stats": {},
-            "rules_files": []}
+            "rules_files": [], "precedents_file": None, "precedents_used": 0}
 
 
 def parse_args(argv):
@@ -1046,6 +1206,7 @@ def parse_args(argv):
     ap.add_argument("--repo-dir")
     ap.add_argument("--artifacts", nargs="+", action="extend", default=[])
     ap.add_argument("--rules", action="append", default=[])
+    ap.add_argument("--precedents")
     ap.add_argument("--out")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--judge-cmd")
@@ -1063,13 +1224,27 @@ def evaluate(args):
         parsed = parse_transcript(args.transcript)
         arts = read_artifacts(args.artifacts)
         rules_text = read_rules(args.rules)
+        precedents_text, n_prec = read_precedents(args.precedents)
     except InputError as e:
         result["error"] = str(e)
         return result, {}, None
 
+    if args.precedents:
+        result["precedents_file"] = os.path.abspath(args.precedents)
+        result["precedents_used"] = n_prec
+
     pr, pr_err = (None, None)
+    diff, diff_err = None, None
     if args.pr:
         pr, pr_err = fetch_pr(args.pr)
+        if pr is not None:
+            diff, diff_err = fetch_pr_diff(args.pr)
+    if diff is not None:
+        change_text, change_stats = render_diff(diff)
+    else:
+        change_text, change_stats = render_changes(parsed["changes"])
+        if args.pr:
+            change_stats["pr_diff_error"] = diff_err or pr_err
 
     task_text = render_task(parsed["task"])
     last_text = render_last(parsed["assistant"])
@@ -1103,11 +1278,13 @@ def evaluate(args):
         "task_messages": len(parsed["task"]),
         "evidence_chars": len(task_text) + len(last_text) + len(evidence_text),
         "max_chars": args.max_chars,
+        "change": change_stats,
     }
     result["facts"] = {k: v for k, v in facts.items() if not k.startswith("_")}
 
     prompt = build_prompt(task_text, render_pr(args.pr, pr, pr_err), facts,
-                          evidence_text, last_text, rules_text)
+                          evidence_text, last_text, rules_text,
+                          precedents_text, change_text)
     t0 = time.monotonic()
     out, err = run_judge(judge_cmd, prompt, JUDGE_TIMEOUT_S)
     result["judge_seconds"] = round(time.monotonic() - t0, 1)

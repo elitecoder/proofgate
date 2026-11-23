@@ -160,8 +160,8 @@ It's a standalone command. It isn't wired to any hook, and nothing runs it for y
 
 ```
 pg-ready --transcript <session.jsonl> [--pr <PR URL>] [--repo-dir <git dir>]
-         [--artifacts <dir> ...] [--rules <file> ...] [--out <file.json>]
-         [--json] [--judge-cmd "<cmd>"] [--max-chars N]
+         [--artifacts <dir> ...] [--rules <file> ...] [--precedents <file>]
+         [--out <file.json>] [--json] [--judge-cmd "<cmd>"] [--max-chars N]
 ```
 
 Exit codes: `0` ready, `1` not_yet, `3` needs_you, `2` error. An error is never
@@ -191,6 +191,23 @@ ready.
   characters per file and 30,000 in all. The judge counts them as part of the bar: a
   testing rule belongs to proof, and a target or scope rule belongs to fit. The result
   JSON lists the files in `rules_files`. With no `--rules`, the section is left out.
+- From `--precedents`: a JSON-lines file of your past decisions, one
+  `{"outcome": "accepted" | "sent_back", "summary": "..."}` per line. Lines that don't
+  parse or lack either field are skipped. They go under
+  `=== PAST DECISIONS BY THIS PERSON ===`, after the rules (or after the PR when there
+  are no rules), as `ACCEPTED: ...` or `SENT BACK: ...`, with each summary clipped to
+  500 characters and the section to 30,000, keeping the first lines. The judge uses
+  them to set the bar: it doesn't ask for more than you accepted for similar work, and
+  it checks first for the gap you sent similar work back for. Rules win over past
+  decisions. The result JSON records `precedents_file` and `precedents_used`.
+- The change itself, under `=== THE CHANGE ===`, after the task and before the
+  mechanical facts. With `--pr` and a working `gh`, it's `gh pr diff`, clipped to
+  40,000 characters by whole file sections in order, with a count of the files cut.
+  Otherwise, or when `gh pr diff` fails, it's built from the session: each `Edit` and
+  `MultiEdit` with its old and new strings (600 characters each), and each `Write`
+  with its first 800 characters, newest first, within 40,000 characters. Over that
+  budget, non-production files go first, then the oldest edits, and the section says
+  how many it dropped. This budget is separate from `--max-chars`.
 
 **Mechanical facts.** Code computes these and passes them to the judge:
 
@@ -212,6 +229,15 @@ ready.
   path is named `generated-docs`, `reports`, `report`, `notes`, `scratch`, or
   `scratchpad`, or when it sits under `/tmp/`, `/private/tmp/`, or `/var/folders/`.
   `last_change_ts` uses the same rule.
+- Whole-record facts, computed over the whole transcript before any budget trimming,
+  so the judge sees what happened even when the evidence text was cut:
+  `independent_reviews_seen` (up to 30, newest kept: agent calls whose type, name, or
+  description mentions review, adversarial, audit, or critic, plus `gh pr review` and
+  `gh pr view --comments`) and `real_runs_seen` (up to 40, newest kept: run-like Bash
+  calls that succeeded, each marked `after_last_change`), with
+  `independent_reviews_count`, `real_runs_count`, and
+  `real_runs_after_last_change_count`. Their ids are the same `[E#]` ids the evidence
+  uses.
 
 **The five checks.** The judge (default
 `claude -p --model sonnet --setting-sources '' --strict-mcp-config --no-session-persistence --disable-slash-commands --tools ''`,
@@ -254,7 +280,8 @@ with a next step the code writes, when any of these holds:
 - The kind is `docs`, `tests_only`, or `analysis`, but `production_changed` is true. The next step
   names up to five production files and asks for proof by use.
 - A `bug_fix`, `feature`, or `tool_change` cites no proof, an id that doesn't exist,
-  or a call that errored.
+  or a call that errored. An id listed in `real_runs_seen` counts as existing even
+  when the budget dropped it from the evidence text.
 - Every cited proof call ran before `last_change_ts`.
 - A PR was given and its checks aren't green.
 - The PR has conflicts (`mergeable` is `CONFLICTING` or `mergeStateStatus` is

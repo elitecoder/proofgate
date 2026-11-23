@@ -9,7 +9,8 @@ All notable changes to proofgate are documented here. Format follows
 ### Added
 
 - **`pg-ready`, a standalone ready check.** It reads a session transcript, and
-  optionally a PR, artifact directories, and your standing rules (`--rules`), and
+  optionally a PR, artifact directories, your standing rules (`--rules`), and your
+  past decisions (`--precedents`), and
   asks a judge whether the work is
   merge-ready. If it isn't, you get the one next step, or the one question only a
   person can answer. The judge rules on five checks: proof, deferrals, independent
@@ -30,6 +31,10 @@ All notable changes to proofgate are documented here. Format follows
 - The ready check's demands match the change. A small mechanical change needs only
   the cheapest check that shows it took effect, an analysis needs no proof or review,
   and fit ignores how the agent organized its own work.
+- The judge reads the change itself (`gh pr diff`, or the session's edits when there's
+  no PR or `gh` fails), and facts computed over the whole transcript list every
+  independent review and successful real run, so the judge sees them even when the
+  evidence budget cut their text.
 
 ## [0.3.2] - 2026-11-07
 

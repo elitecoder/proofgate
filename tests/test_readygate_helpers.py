@@ -116,8 +116,10 @@ def run_ready(args, data_dir, path_prefix=None, timeout=60):
                           timeout=timeout)
 
 
-def fake_gh(tmp_path, pr=None, fail=False):
-    """A `gh` on PATH that prints `pr` as JSON, or fails."""
+def fake_gh(tmp_path, pr=None, fail=False, diff=None):
+    """A `gh` on PATH: `pr view` prints `pr` as JSON; `pr diff` prints `diff`,
+    or fails when no diff is given. With fail=True every call fails. Each
+    call's arguments are appended to gh-args.txt."""
     d = tmp_path / "fakebin"
     d.mkdir(exist_ok=True)
     gh = d / "gh"
@@ -126,8 +128,15 @@ def fake_gh(tmp_path, pr=None, fail=False):
     else:
         pf = tmp_path / "pr.json"
         pf.write_text(json.dumps(pr))
-        gh.write_text("#!/bin/sh\necho \"$@\" > '%s'\ncat '%s'\n"
-                      % (tmp_path / "gh-args.txt", pf))
+        df = tmp_path / "pr.diff"
+        if diff is not None:
+            df.write_text(diff)
+        gh.write_text(
+            "#!/bin/sh\necho \"$@\" >> '%s'\n"
+            "if [ \"$2\" = diff ]; then\n"
+            "  [ -f '%s' ] || { echo 'no diff' >&2; exit 1; }\n"
+            "  cat '%s'; exit 0\nfi\ncat '%s'\n"
+            % (tmp_path / "gh-args.txt", df, df, pf))
     gh.chmod(0o755)
     return d
 
