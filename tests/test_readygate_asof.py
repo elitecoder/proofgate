@@ -213,3 +213,29 @@ def test_prompt_mechanical_unknown_sentence():
          "mechanical on the check results alone.")
     assert s in p
     assert p.index("STEP 4. MECHANICAL.") < p.index(s) < p.index("CHOOSE A STATUS.")
+
+
+def test_inline_review_comments_after_the_time_are_left_out(tmp_path):
+    inline = json.dumps([
+        {"id": 1, "user": {"login": "bot[bot]"}, "path": "src/export.py", "line": 3,
+         "created_at": ts(6), "body": "EARLY INLINE"},
+        {"id": 2, "user": {"login": "bot[bot]"}, "path": "src/export.py", "line": 4,
+         "created_at": ts(30), "body": "LATE INLINE"}])
+    gh = fake_gh(tmp_path, _pr(), check_runs=GREEN, compare=DIFF,
+                 review_comments=inline)
+    _, _, prompt = _go(tmp_path, verdict(evidence=["E1"]), gh)
+    pr_sec = prompt[prompt.index("=== PULL REQUEST ==="):prompt.index("=== TASK ===")]
+    assert "INLINE REVIEW COMMENTS (1, newest first):" in pr_sec
+    assert "EARLY INLINE" in pr_sec and "LATE INLINE" not in pr_sec
+
+
+def test_a_check_carries_its_summary_only_once_it_completed(tmp_path):
+    done = dict(_run_obj("unit", ts(7), ts(8), "success"),
+                output={"title": "Unit", "summary": "DONE SUMMARY"})
+    running = dict(_run_obj("e2e", ts(9), ts(15), "failure"),
+                   output={"title": "E2E", "summary": "LATER SUMMARY"})
+    gh = fake_gh(tmp_path, _pr(), check_runs=_run_page(done, running), compare=DIFF)
+    _, res, _ = _go(tmp_path, verdict(evidence=["E1"]), gh)
+    texts = {c["name"]: c["text"] for c in res["facts"]["checks"]["latest"]}
+    assert texts == {"unit": "Unit DONE SUMMARY", "e2e": ""}
+    assert "/status" not in _gh_log(tmp_path)

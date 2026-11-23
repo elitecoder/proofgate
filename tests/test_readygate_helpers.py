@@ -130,11 +130,13 @@ def run_ready(args, data_dir, path_prefix=None, timeout=60):
 
 
 def fake_gh(tmp_path, pr=None, fail=False, diff=None, check_runs=None,
-            compare=None):
+            compare=None, review_comments=None, statuses=None):
     """A `gh` on PATH: `pr view` prints `pr` as JSON; `pr diff` prints `diff`;
     `api .../check-runs` prints `check_runs` (raw text); `api .../compare/...`
-    prints `compare`. A call whose text is not given fails. With fail=True every
-    call fails. Each call's arguments are appended to gh-args.txt."""
+    prints `compare`; `api .../pulls/N/comments` prints `review_comments` and
+    `api .../status` prints `statuses` (raw text). A call whose text is not given
+    fails. With fail=True every call fails. Each call's arguments are appended
+    to gh-args.txt."""
     d = tmp_path / "fakebin"
     d.mkdir(exist_ok=True)
     gh = d / "gh"
@@ -145,7 +147,8 @@ def fake_gh(tmp_path, pr=None, fail=False, diff=None, check_runs=None,
         pf.write_text(json.dumps(pr))
         files = {}
         for key, text in (("diff", diff), ("runs", check_runs),
-                          ("compare", compare)):
+                          ("compare", compare), ("inline", review_comments),
+                          ("status", statuses)):
             f = tmp_path / ("gh-%s.txt" % key)
             if text is not None:
                 f.write_text(text)
@@ -158,9 +161,12 @@ def fake_gh(tmp_path, pr=None, fail=False, diff=None, check_runs=None,
             "  'pr diff') out '%(diff)s' diff ;;\n"
             "  api*check-runs*) out '%(runs)s' check-runs ;;\n"
             "  api*compare*) out '%(compare)s' compare ;;\n"
+            "  api*/pulls/*/comments) out '%(inline)s' review-comments ;;\n"
+            "  api*/status) out '%(status)s' status ;;\n"
             "esac\ncat '%(pr)s'\n"
             % {"log": tmp_path / "gh-args.txt", "pr": pf, "diff": files["diff"],
-               "runs": files["runs"], "compare": files["compare"]})
+               "runs": files["runs"], "compare": files["compare"],
+               "inline": files["inline"], "status": files["status"]})
     gh.chmod(0o755)
     return d
 

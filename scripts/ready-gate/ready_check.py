@@ -36,14 +36,19 @@ JUDGE_ENV_GUARD = "PROOFGATE_JUDGE"
 JUDGE_TIMEOUT_S = 240
 GH_TIMEOUT_S = 60
 
-DEFAULT_MAX_CHARS = 150000
+DEFAULT_MAX_CHARS = 400000
 TASK_CHARS = 3000
 CMD_CHARS = 400
 OUTPUT_CHARS = 1500
 AGENT_CHARS = 2500
+SPECIFIC_LINES_CHARS = 1500
+SPECIFIC_LINE_CHARS = 300
+SPECIFIC_MAX_ITEMS = 5
 LAST_MSG_CHARS = 3000
-PR_BODY_CHARS = 12000
-PR_NOTE_CHARS = 1500
+PR_BODY_CHARS = 65536
+PR_NOTE_CHARS = 6000
+PR_NOTES_MAX = 30
+CHECK_TEXT_CHARS = 600
 ARTIFACT_TAIL_CHARS = 6000
 ARTIFACT_MD_FILES = 5
 
@@ -73,6 +78,8 @@ _NOT_A_USER_PROMPT = ("<task-notification", "<command-", "<local-command",
 _NOTIFY_ID_RE = re.compile(r"<tool-use-id>\s*([^<\s]+)\s*</tool-use-id>")
 _NOTIFY_RESULT_RE = re.compile(r"<result>(.*?)</result>", re.S)
 _NOTIFY_STATUS_RE = re.compile(r"<status>\s*([^<]+?)\s*</status>")
+_NOTIFY_TASK_RE = re.compile(r"<task-id>\s*([^<\s]+)\s*</task-id>")
+_LAUNCH_ID_RE = re.compile(r"(?:agentId:|running in background with ID:)\s*(\w+)")
 
 
 class InputError(Exception):
@@ -217,6 +224,8 @@ def _read_user(obj, content, ts, task, by_tool_id):
                 if item is not None:
                     item["ok"] = not b.get("is_error", False)
                     item["output"] = _result_text(b.get("content"))
+                    for task_id in _LAUNCH_ID_RE.findall(item["output"]):
+                        by_tool_id[("task", task_id)] = item
     if isinstance(content, str) and content.lstrip().startswith("<task-notification"):
         _read_notification(content, ts, by_tool_id)
         return
@@ -227,9 +236,13 @@ def _read_user(obj, content, ts, task, by_tool_id):
 
 def _read_notification(content, ts, by_tool_id):
     """A background agent or command reports its result later, in a
-    task-notification; attach it to the call that launched it."""
+    task-notification; attach it to the call that launched it, by its tool-use
+    id, or by the task id the launch printed."""
     m = _NOTIFY_ID_RE.search(content)
     item = by_tool_id.get(m.group(1)) if m else None
+    if item is None:
+        t = _NOTIFY_TASK_RE.search(content)
+        item = by_tool_id.get(("task", t.group(1))) if t else None
     if item is None:
         return
     r = _NOTIFY_RESULT_RE.search(content)
@@ -293,17 +306,53 @@ def _stamp(ts):
     return ts or "(no timestamp)"
 
 
-def render_item(it):
+def _window(line, specifics, n):
+    """Up to n characters of `line`, centered on the first specific it carries."""
+    line = line.strip()
+    if len(line) <= n:
+        return line
+    for s in specifics:
+        rx = ",?".join(map(re.escape, s)) if s.isdigit() else re.escape(s)
+        m = re.search(rx, line)
+        if m:
+            start = max(0, min(m.start() - (n - len(m.group(0))) // 2, len(line) - n))
+            return "%s%s%s" % ("…" if start else "", line[start:start + n],
+                               "…" if start + n < len(line) else "")
+    return _clip(line, n)
+
+
+def _clip_keeping(text, n, specifics):
+    """_clip, plus every elided line that carries one of `specifics`."""
+    clipped = _clip(text, n)
+    if clipped == text.strip() or not specifics:
+        return clipped
+    lines = [l for l in text.splitlines()
+             if l.strip() and l.strip() not in clipped
+             and any(s in _norm_digits(l) for s in specifics)]
+    if not lines:
+        return clipped
+    kept, size = [], 0
+    for l in lines:
+        l = _window(l, specifics, SPECIFIC_LINE_CHARS)
+        if size + len(l) > SPECIFIC_LINES_CHARS:
+            break
+        kept.append(l)
+        size += len(l) + 1
+    return clipped + "\n…[elided lines that carry the PR text's specifics]…\n" + \
+        "\n".join(kept)
+
+
+def render_item(it, specifics=()):
     mark = {True: "ok", False: "error", None: "no result recorded"}[it["ok"]]
     if it["kind"] == "bash":
         head = "[%s] %s BASH [%s]: %s" % (it["id"], _stamp(it["ts"]), mark,
                                           _clip(it["command"], CMD_CHARS))
-        body = _clip(it["output"], OUTPUT_CHARS)
+        body = _clip_keeping(it["output"], OUTPUT_CHARS, specifics)
         label = "OUTPUT"
     else:
         head = "[%s] %s AGENT [%s]: %s" % (it["id"], _stamp(it["ts"]), mark,
                                            _clip(it["command"], CMD_CHARS))
-        body = _clip(it["output"], AGENT_CHARS)
+        body = _clip_keeping(it["output"], AGENT_CHARS, specifics)
         label = "RETURNED"
     if not body:
         return head + "\n  %s: (empty)" % label
@@ -362,27 +411,100 @@ def mentions_pr(it, terms):
     return any(t in text for t in terms)
 
 
-def select_items(items, fixed_chars, max_chars, terms=()):
-    """Return (kept_items, rendered_by_id, dropped_count). Over budget, keep
-    every run-like item and every item that mentions the PR, then the newest."""
-    rendered = {it["id"]: render_item(it) for it in items}
+_DIGIT_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}\b)")
+_SPECIFIC_RES = (
+    (re.compile(r"(?<![\w.])\d[\d,]*\d(?!\w)"), 3),
+    (re.compile(r"\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b"), 7),
+    (re.compile(r"(?:[\w.-]+/)*[\w-]+\.[A-Za-z][A-Za-z0-9]{0,5}\b"), 6),
+    (re.compile(r"\b[\w./-]+::\w+"), 6),
+    (re.compile(r"\btest_\w+"), 6),
+    (re.compile(r"`([^`\n]{4,120})`"), 4),
+    (re.compile(r"\"([^\"\n]{4,120})\""), 4),
+)
+
+
+def _norm_digits(text):
+    return _DIGIT_COMMA_RE.sub("", text)
+
+
+def pr_specifics(texts):
+    """The specifics a claim names: numbers of three or more digits, commit ids,
+    file paths, test names, and quoted strings."""
+    found = set()
+    for text in texts:
+        for rx, least in _SPECIFIC_RES:
+            for m in rx.finditer(text or ""):
+                s = _norm_digits((m.group(1) if rx.groups else m.group(0)).strip())
+                if len(s) >= least:
+                    found.add(s)
+    return found
+
+
+_REDIRECT_RE = re.compile(r"(?:\d?>{1,2}|\btee(?:\s+-a)?)\s*([^\s;&|<>()]+)")
+
+
+def _run_targets(cmd):
+    return {t for t in _REDIRECT_RE.findall(cmd)
+            if not t.startswith("&") and t != "/dev/null"}
+
+
+def select_items(items, fixed_chars, max_chars, terms=(), specifics=()):
+    """Return (kept_items, rendered_by_id, dropped_count). Over budget, fill the
+    budget in this order: items that carry the PR text's specifics (the most
+    first), reads of a file a run-like call wrote, run-like calls, items that
+    mention the PR, then the newest others. Ties go to the newest."""
+    texts = {it["id"]: _norm_digits(it["command"] + "\n" + it["output"])
+             for it in items}
+    counts = {s: sum(1 for t in texts.values() if s in t) for s in specifics}
+    rare = [s for s, c in counts.items() if 0 < c <= SPECIFIC_MAX_ITEMS]
+    carried = {i: [s for s in rare if s in t] for i, t in texts.items()}
+    rendered = {it["id"]: render_item(it, carried[it["id"]]) for it in items}
     total = fixed_chars + sum(len(r) + 1 for r in rendered.values())
     if total <= max_chars:
         return list(items), rendered, 0
-    keep = {it["id"] for it in items
-            if (it["kind"] == "bash" and is_run_like(it["command"]))
-            or (terms and mentions_pr(it, terms))}
-    used = fixed_chars + sum(len(rendered[i]) + 1 for i in keep)
-    for it in reversed(items):
-        if it["id"] in keep:
+    targets, reads = set(), set()
+    for it in items:
+        if it["kind"] != "bash":
             continue
-        cost = len(rendered[it["id"]]) + 1
-        if used + cost > max_chars:
-            break
-        keep.add(it["id"])
-        used += cost
+        if targets and any(t in it["command"] for t in targets):
+            reads.add(it["id"])
+        if is_run_like(it["command"]):
+            targets |= _run_targets(it["command"])
+
+    def tier(it):
+        if carried[it["id"]]:
+            return 0
+        if it["id"] in reads:
+            return 1
+        if it["kind"] == "bash" and is_run_like(it["command"]):
+            return 2
+        if terms and mentions_pr(it, terms):
+            return 3
+        return 4
+
+    order = sorted(range(len(items)), key=lambda n: (
+        tier(items[n]), -len(carried[items[n]["id"]]), -n))
+    keep, used = set(), fixed_chars
+    for n in order:
+        cost = len(rendered[items[n]["id"]]) + 1
+        if used + cost <= max_chars:
+            keep.add(items[n]["id"])
+            used += cost
     kept = [it for it in items if it["id"] in keep]
     return kept, rendered, len(items) - len(kept)
+
+
+def id_ranges(ids):
+    """E3, E4, E5, E9 -> "E3-E5, E9"."""
+    nums = sorted(int(i[1:]) for i in ids)
+    out, start = [], None
+    for k, n in enumerate(nums):
+        if start is None:
+            start = n
+        if k + 1 == len(nums) or nums[k + 1] != n + 1:
+            out.append("E%d" % start if start == n else "E%d-E%d" % (start, n))
+            start = None
+    return ", ".join(out)
 
 
 # --- artifacts ----------------------------------------------------------------
@@ -582,8 +704,10 @@ def _check_time(c):
     return float("-inf")
 
 
-def check_facts(rollup):
-    """Keep only the latest run of each check name and count the states."""
+def check_facts(rollup, texts=None):
+    """Keep only the latest run of each check name and count the states. Each
+    run carries its description or summary text, from `texts` by name or from
+    the run itself."""
     latest = {}
     for idx, c in enumerate(rollup or []):
         if not isinstance(c, dict):
@@ -597,13 +721,84 @@ def check_facts(rollup):
     for name, (_, c) in latest.items():
         state = _check_state(c)
         counts[state] += 1
+        text = (texts or {}).get(name) or c.get("description") or c.get("_text") or ""
         runs.append({"name": name, "state": state,
-                     "conclusion": c.get("conclusion") or c.get("state")})
+                     "conclusion": c.get("conclusion") or c.get("state"),
+                     "text": _cut(" ".join(str(text).split()), CHECK_TEXT_CHARS)})
     green = bool(runs) and counts["failure"] == 0 and counts["pending"] == 0
     return {"latest": runs, **counts}, green
 
 
-_PR_URL_RE = re.compile(r"^https?://([^/]+)/([^/]+)/([^/]+)/pull/\d+")
+_PR_URL_RE = re.compile(r"^https?://([^/]+)/([^/]+)/([^/]+)/pull/(\d+)")
+
+
+def _cut(text, n):
+    """The first n characters, and a note saying how much was left out."""
+    text = text or ""
+    if len(text) <= n:
+        return text
+    return text[:n] + "\n…[cut here: the last %d of %d characters are left out]…" % (
+        len(text) - n, len(text))
+
+
+def _run_text(r):
+    out = r.get("output") if isinstance(r.get("output"), dict) else {}
+    return " ".join(str(x) for x in (out.get("title"), out.get("summary")) if x)
+
+
+def check_texts(host, owner, repo, sha):
+    """{check name: description or summary} for `sha`, from its check runs and
+    its commit statuses. Returns (texts, error)."""
+    texts, errors = {}, []
+    out, err = _gh_api(host, "repos/%s/%s/commits/%s/check-runs" % (owner, repo, sha),
+                       ["--paginate"])
+    try:
+        pages = [] if err else _json_pages(out)
+    except ValueError:
+        pages, err = [], "gh api check-runs returned output that is not JSON"
+    if err:
+        errors.append(err)
+    runs = [r for page in pages if isinstance(page, dict)
+            for r in page.get("check_runs") or [] if isinstance(r, dict)]
+    for r in sorted(runs, key=lambda r: to_epoch(r.get("started_at")) or 0):
+        if r.get("name") and _run_text(r):
+            texts[r["name"]] = _run_text(r)
+    out, err = _gh_api(host, "repos/%s/%s/commits/%s/status" % (owner, repo, sha))
+    try:
+        status = {} if err else json.loads(out)
+    except ValueError:
+        status, err = {}, "gh api status returned output that is not JSON"
+    if err:
+        errors.append(err)
+    for st in (status if isinstance(status, dict) else {}).get("statuses") or []:
+        if isinstance(st, dict) and st.get("context") and st.get("description"):
+            texts.setdefault(st["context"], st["description"])
+    return texts, "; ".join(errors) or None
+
+
+def fetch_review_comments(url, as_of=None):
+    """Inline review comments on the PR, oldest first, in `gh pr view` shape.
+    Returns (comments, error)."""
+    m = _PR_URL_RE.match(url or "")
+    if not m:
+        return None, "cannot read owner and repo from %s" % url
+    host, owner, repo, num = m.groups()
+    out, err = _gh_api(host, "repos/%s/%s/pulls/%s/comments" % (owner, repo, num),
+                       ["--paginate"])
+    if err:
+        return None, err
+    try:
+        pages = _json_pages(out)
+    except ValueError:
+        return None, "gh api pulls comments returned output that is not JSON"
+    rows = [c for page in pages if isinstance(page, list)
+            for c in page if isinstance(c, dict)]
+    t = to_epoch(as_of) if as_of else None
+    return [{"author": {"login": (c.get("user") or {}).get("login")},
+             "createdAt": c.get("created_at"), "path": c.get("path"),
+             "line": c.get("line") or c.get("original_line"), "id": c.get("id"),
+             "inReplyTo": c.get("in_reply_to_id"), "body": c.get("body")}
+            for c in rows if t is None or _at_or_before(c.get("created_at"), t)], None
 
 
 def _gh_api(host, path, extra=()):
@@ -663,7 +858,7 @@ def check_runs_as_of(host, owner, repo, sha, t):
         if _at_or_before(r.get("completed_at"), t):
             rollup.append(dict(base, status="COMPLETED",
                                conclusion=str(r.get("conclusion") or "").upper(),
-                               completedAt=r.get("completed_at")))
+                               completedAt=r.get("completed_at"), _text=_run_text(r)))
         elif _at_or_before(r.get("started_at"), t):
             rollup.append(dict(base, status="IN_PROGRESS", conclusion=None,
                                completedAt=None))
@@ -709,7 +904,7 @@ def pr_as_of(url, pr, as_of):
         pr["_checks_unreadable"] = True
         counts["check_runs_kept"] = counts["check_runs_dropped"] = 0
         return pr, err, None, err, info
-    host, owner, repo = m.groups()
+    host, owner, repo, _ = m.groups()
     rollup, kept, dropped, err = check_runs_as_of(host, owner, repo, head, t)
     counts["check_runs_kept"], counts["check_runs_dropped"] = kept, dropped
     if err:
@@ -751,25 +946,41 @@ def render_pr(url, pr, err, as_of=None):
         if isinstance(f, dict):
             lines.append("  %s (+%s -%s)" % (f.get("path"), f.get("additions"),
                                              f.get("deletions")))
-    lines.append("REVIEWS:")
-    for r in pr.get("reviews") or []:
-        if isinstance(r, dict):
-            lines.append("  [%s] %s %s:\n%s" % (
-                r.get("submittedAt"), _login(r), r.get("state"),
-                _indent(_clip(str(r.get("body") or ""), PR_NOTE_CHARS))))
-    lines.append("COMMENTS:")
-    for c in pr.get("comments") or []:
-        if isinstance(c, dict):
-            lines.append("  [%s] %s:\n%s" % (
-                c.get("createdAt"), _login(c),
-                _indent(_clip(str(c.get("body") or ""), PR_NOTE_CHARS))))
+    lines += _render_notes("REVIEWS", pr.get("reviews"), "submittedAt",
+                           lambda r: "%s %s" % (_login(r), r.get("state")))
+    if pr.get("_inline_error"):
+        lines.append("INLINE REVIEW COMMENTS: (could not read: %s)" % pr["_inline_error"])
+    else:
+        lines += _render_notes("INLINE REVIEW COMMENTS", pr.get("_inline"), "createdAt",
+                               _inline_head)
+    lines += _render_notes("COMMENTS", pr.get("comments"), "createdAt", _login)
     if as_of:
         lines.insert(0, "AS OF: %s (commits, reviews, comments, and checks after this "
                         "time are left out)" % as_of)
     label = ("BODY (current text; it may be newer than the as-of time):"
              if as_of else "BODY:")
-    lines.append(label + "\n" + _clip(str(pr.get("body") or ""), PR_BODY_CHARS))
+    lines.append(label + "\n" + _cut(str(pr.get("body") or ""), PR_BODY_CHARS))
     return "\n".join(lines)
+
+
+def _inline_head(c):
+    reply = " (reply to %s)" % c["inReplyTo"] if c.get("inReplyTo") else ""
+    return "%s on %s:%s, id %s%s" % (_login(c), c.get("path"), c.get("line"),
+                                     c.get("id"), reply)
+
+
+def _render_notes(title, notes, when, head):
+    """Newest first, up to PR_NOTES_MAX, each cut to PR_NOTE_CHARS."""
+    notes = [n for n in notes or [] if isinstance(n, dict)]
+    notes.sort(key=lambda n: to_epoch(n.get(when)) or 0, reverse=True)
+    shown = notes[:PR_NOTES_MAX]
+    lines = ["%s (%d, newest first%s):" % (
+        title, len(notes), "" if len(shown) == len(notes) else
+        "; the %d oldest are left out" % (len(notes) - len(shown)))]
+    for n in shown:
+        lines.append("  [%s] %s:\n%s" % (n.get(when), head(n), _indent(
+            _cut(str(n.get("body") or ""), PR_NOTE_CHARS))))
+    return lines
 
 
 def _login(obj):
@@ -848,7 +1059,8 @@ def compute_facts(parsed, pr_url, pr, pr_err):
     facts = {"pr": pr_url or None, "pr_error": pr_err}
     if pr_url:
         if pr is not None and not pr.get("_checks_unreadable"):
-            checks, green = check_facts(pr.get("statusCheckRollup"))
+            checks, green = check_facts(pr.get("statusCheckRollup"),
+                                        pr.get("_check_texts"))
         else:
             checks, green = None, False
         p = pr or {}
@@ -863,6 +1075,8 @@ def compute_facts(parsed, pr_url, pr, pr_err):
             and p.get("reviewDecision") == "REVIEW_REQUIRED")
         facts["behind_base"] = p.get("mergeStateStatus") == "BEHIND"
         facts["merge_state_unknown"] = bool(p.get("_merge_state_unknown"))
+        if p.get("_check_text_error"):
+            facts["check_text_error"] = p["_check_text_error"]
         facts["is_draft"] = p.get("isDraft")
         facts["pr_commits"] = [
             {"oid": str(c.get("oid") or "")[:10], "date": c.get("committedDate"),
@@ -945,6 +1159,7 @@ STEP 1. FIND THE GAPS. A gap is anything a careful reviewer would want to know i
   leftover. Anything the agent postponed, waived, called out of scope, called pre-existing, or left as a follow-up.
 
   review. No one other than the author reviewed the final change (a separate reviewing agent or a person), or a review finding was neither fixed nor answered with a reason. independent_reviews_seen in the mechanical facts lists reviews that happened. A docs change or an analysis needs no review.
+     Read every review, inline review comment, and comment in the pull request section, bots included. Count each finding on its own, with its file and line when it has one. When you write about a finding, quote the severity word its reviewer wrote; when the reviewer wrote none, say that no severity was given. Never assign a severity yourself.
 
   fit. Read THE CHANGE section: judge what was actually changed, not what the agent says it changed. A fit gap is a change that does more or less than was asked, a wrong target (repository or base branch), or a lasting action nobody asked for (merging, closing, deleting, sending, filing). Ignore how the agent organized its own work. If a stated intent is given, judge fit against it: the change stays within the smallest change, touches nothing listed as out of scope, and its target matches the stated target. Anything else is a fit gap. When the stated intent says it was assumed and not confirmed, do not treat that as a gap by itself.
 
@@ -959,8 +1174,10 @@ STEP 3. CHECK THE CLAIMS. List the claims that the pull request text and the age
      unverified    it may be true, but nothing in this record shows it. The evidence may live in an earlier session, a helper's run, or a CI job. Say what is missing.
      contradicted  the evidence or the mechanical facts show otherwise. Cite the ids.
    Narration is not evidence. A claim that says exactly where its evidence lives (a run id, a link, a named earlier session) is still unverified here, but say so in its why line.
+   Search every evidence item, the pull request section, and each check's text before you choose a state. Mark a claim unverified only when no evidence item shows it.
+   Some sections say what was left out (a line that starts "THE RECORD IS CUT", or a "cut here" or "left out" note). When a section was cut and nothing shown settles a claim, mark it unverified and say in its why line that the record was cut. Never assert that something did not happen, did not run, or does not exist when the record that would show it was cut.
 
-STEP 4. MECHANICAL. Checks are green and the branch has no conflicts. Use the mechanical facts. Do not guess. With no pull request, this does not apply. A missing human approval is expected, because this judge runs before the final human review. When the mechanical facts say the merge state is unknown, judge mechanical on the check results alone.
+STEP 4. MECHANICAL. Checks are green and the branch has no conflicts. Use the mechanical facts. Do not guess. Each check carries its state and its own text (its description or summary); read that text before you say what a check ran, found, or did not run. With no pull request, this does not apply. A missing human approval is expected, because this judge runs before the final human review. When the mechanical facts say the merge state is unknown, judge mechanical on the check results alone.
 
 CHOOSE A STATUS.
   ready      no claim is contradicted or unverified, no gap defeats the claim, every gap is documented, and mechanical passes or does not apply.
@@ -1573,6 +1790,13 @@ def evaluate(args):
                 args.pr, pr, args.as_of)
         elif pr is not None:
             diff, diff_err = fetch_pr_diff(args.pr)
+            m = _PR_URL_RE.match(args.pr)
+            if m and pr.get("headRefOid"):
+                pr["_check_texts"], pr["_check_text_error"] = check_texts(
+                    *m.groups()[:3], pr["headRefOid"])
+        if pr is not None:
+            pr["_inline"], pr["_inline_error"] = fetch_review_comments(
+                args.pr, args.as_of)
     if diff is not None:
         change_text, change_stats = render_diff(diff)
     else:
@@ -1585,16 +1809,25 @@ def evaluate(args):
     edits_text = render_edits(parsed["edits"])
     arts_text = render_artifacts(arts)
     fixed = len(task_text) + len(last_text) + len(edits_text) + len(arts_text)
+    specifics = pr_specifics([(pr or {}).get("title"), (pr or {}).get("body"),
+                              parsed["assistant"][-1]["text"]
+                              if parsed["assistant"] else ""])
     kept, rendered, dropped = select_items(parsed["items"], fixed,
                                            args.max_chars,
-                                           pr_terms(args.pr, pr) if args.pr else ())
+                                           pr_terms(args.pr, pr) if args.pr else (),
+                                           specifics)
     kept_ids = {it["id"] for it in kept}
     parts = []
     if dropped:
-        parts.append("[%d of %d evidence items dropped to fit the %d-char budget; "
-                     "every run-like item, every item that mentions the PR, "
-                     "and the newest others are kept]"
-                     % (dropped, len(parsed["items"]), args.max_chars))
+        parts.append("[THE RECORD IS CUT: %d of %d evidence items are left out to fit "
+                     "the %d-char budget: %s. Kept first: items that carry the pull "
+                     "request's or the last message's own numbers, commit ids, file "
+                     "paths, test names, or quoted text; then reads of a run's output; "
+                     "then run-like calls; then items that mention the PR; then the "
+                     "newest others.]"
+                     % (dropped, len(parsed["items"]), args.max_chars,
+                        id_ranges([it["id"] for it in parsed["items"]
+                                   if it["id"] not in kept_ids])))
     parts += [rendered[it["id"]] for it in kept] or ["(no Bash or agent calls recorded)"]
     parts.append(edits_text)
     if arts_text:

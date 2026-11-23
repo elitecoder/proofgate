@@ -453,7 +453,9 @@ STEP3_TEXT = (
     "     unverified    it may be true, but nothing in this record shows it. The evidence may live in an earlier session, a helper's run, or a CI job. Say what is missing.\n"
     "     contradicted  the evidence or the mechanical facts show otherwise. Cite the ids.\n"
     "   Narration is not evidence. A claim that says exactly where its evidence lives (a run id, a link, a named earlier session) is still unverified here, but say so in its why line.\n"
-    "\nSTEP 4. MECHANICAL.")
+    "   Search every evidence item, the pull request section, and each check's text before you choose a state. Mark a claim unverified only when no evidence item shows it.\n"
+    "   Some sections say what was left out (a line that starts \"THE RECORD IS CUT\", or a \"cut here\" or \"left out\" note). When a section was cut and nothing shown settles a claim, mark it unverified and say in its why line that the record was cut. Never assert that something did not happen, did not run, or does not exist when the record that would show it was cut.\n"
+    "\nSTEP 4. MECHANICAL. Checks are green and the branch has no conflicts. Use the mechanical facts. Do not guess. Each check carries its state and its own text (its description or summary); read that text before you say what a check ran, found, or did not run.")
 
 
 def test_prompt_is_the_current_text():

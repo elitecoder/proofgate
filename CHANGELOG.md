@@ -26,6 +26,28 @@ All notable changes to proofgate are documented here. Format follows
   when a `docs`, `tests_only`, or `analysis` change touches production files. Exit
   codes: `0` ready, `1` not yet, `3` needs a person, `2` error. A `ready` verdict
   writes a receipt with its gaps under `ledger/receipts/ready/`. No hook runs it.
+- **`pg-ready` shows the judge the proof a long record holds.** Each change below
+  comes from a judge that marked a claim unverified, or said a check hadn't run,
+  while the record held the proof.
+  - The evidence budget (`--max-chars`) defaults to 400,000 characters instead of
+    150,000. Over the budget, the check keeps first the items that carry the PR text's
+    own specifics (numbers of three or more digits, commit ids, file paths, test
+    names, and quoted strings from the PR and the last message), then reads of a
+    run's output file over the command that started the run. An item too big for the
+    room left no longer stops smaller ones from going in. The evidence opens with a
+    `[THE RECORD IS CUT: ...]` line that names the ids left out.
+  - A background agent's result that arrives without a tool-use id now attaches to
+    its launch by task id.
+  - The PR body goes in whole up to GitHub's 65,536-character limit, instead of its
+    first 7,200 and last 4,800 characters.
+  - Inline review comments now reach the judge. Reviews, inline review comments,
+    and comments go in newest first, up to 30 of each and 6,000 characters each,
+    instead of 1,500, with a note for anything cut. The judge quotes a reviewer's own
+    severity word and never assigns one.
+  - Each check in the facts carries its description or summary text, up to 600
+    characters.
+  - The judge marks a claim unverified only when no evidence item shows it, and when
+    the record was cut, it says so instead of saying the thing didn't happen.
 - `pg-ready --gaps-block` prints a Gaps block with a stable id per gap, ready to paste
   into the PR. Nothing writes to a PR for you.
 - **`pg-gaps`, so gaps stop getting lost.** It reads Gaps blocks back from merged PRs:

@@ -175,29 +175,69 @@ ready.
 - From the transcript: the first two user messages (the task), every Bash call with
   its output and ok/error status, every `Agent` or `Task` call with what it returned,
   the path of every edited file, and the last three assistant messages. Bash and agent
-  calls are numbered `[E1]`, `[E2]`, ... with their timestamps. Over the `--max-chars`
-  budget (default 150,000), the check keeps the task, the last messages, every
-  run-like call (test runners, browser drivers, scripts, `prove`, `curl`, `gh pr`,
-  `git commit`, `git push`), then the newest other calls, and says how many it dropped.
-  With `--pr`, every call whose command, output, or description mentions
-  `pull/<number>`, the head branch, or the name of a changed file (8 characters or
-  longer) is kept too.
+  calls are numbered `[E1]`, `[E2]`, ... with their timestamps. A background agent or
+  command that reports later attaches its result to the call that launched it, by
+  tool-use id or by the task id the launch printed.
+- The evidence budget, `--max-chars` (default 400,000). The task, the last
+  messages, the edit list, and the artifacts always go in. Over the budget, the check
+  fills the rest in this order, newest first within each step, and skips any item
+  too big for the room left:
+  1. Items that carry the PR text's own specifics, the most first. The specifics come
+     from the PR title and body and the session's last message: numbers of three or
+     more digits (commas ignored, so `12,345` matches `12345`), commit ids, file
+     paths, test names, and quoted strings. A specific found in more than five items
+     doesn't count.
+  2. Reads of a file that an earlier run-like call wrote (`> file`, `tee file`), so a
+     run's output beats the command that started it.
+  3. Run-like calls (test runners, browser drivers, scripts, `prove`, `curl`, `gh pr`,
+     `git commit`, `git push`).
+  4. With `--pr`, calls whose command, output, or description mentions
+     `pull/<number>`, the head branch, or the name of a changed file (8 characters or
+     longer).
+  5. The newest other calls.
+
+  When anything is left out, the evidence starts with a `[THE RECORD IS CUT: ...]`
+  line that gives the count and the ids left out. An output clipped to its
+  per-item length (1,500 characters for Bash, 2,500 for an agent) keeps its elided
+  lines that carry a specific, up to 1,500 more characters, each cut to 300
+  characters centered on the specific.
+- The budget numbers. Measured on 2026-11-23 through the default judge command with
+  `claude-opus-5-5`: the model reports a 1,000,000-token window, and a 1,889,287-character
+  prompt (838,970 tokens) went through. Real ready-check prompts ran about 2.2
+  characters per token, so the 400,000-character default is about 180,000 tokens,
+  and a worst-case prompt with every PR section full stays near half the window.
+  Cost grows with size: a 315,000-character prompt cost $1.14.
 - From `--pr`: `gh pr view --json ...` (title, body, commits, files, checks, reviews,
   comments, merge state). The PR comes first in the prompt, ahead of the task, and
   the judge rules on that PR only, not on other work the session did. If `gh` fails,
   the check goes on without the PR and records the error.
+  - The body goes in whole, up to GitHub's limit of 65,536 characters. Past that, a
+    note says how many characters at the end were left out.
+  - Inline review comments come from `gh api repos/{owner}/{repo}/pulls/{n}/comments
+    --paginate`, each with its author, file, line, id, and the id it replies to. If
+    that call fails, the PR section names the error.
+  - Reviews, inline review comments, and conversation comments each go in newest
+    first, bots included: up to 30 of each, each cut at 6,000 characters. A note says
+    how many older ones, or how many characters, were left out.
+  - Each check's description or summary comes from `gh api
+    repos/{owner}/{repo}/commits/{sha}/check-runs --paginate` (the run's output title
+    and summary) and `gh api repos/{owner}/{repo}/commits/{sha}/status` (a status
+    context's description). If either call fails, the facts carry
+    `check_text_error`.
 - From `--as-of <time>` (only with `--pr`; without it, it's a usage error that exits
   `2`): the PR as it stood at that time, for replaying a past session. Everything goes
   through `gh`, and any failure degrades the way a `gh pr view` failure does, with
   the error in the facts.
-  - Commits, reviews, and comments dated after the time are left out. The as-of head
+  - Commits, reviews, comments, and inline review comments dated after the time are
+    left out. The as-of head
     is the last commit at or before the time. With no commit by then, the PR didn't
     exist yet, so the check goes on without PR data and records `as_of_status:
     not_opened`.
   - Checks come from `gh api repos/{owner}/{repo}/commits/{sha}/check-runs --paginate`
     for the as-of head. A run that completed by the time keeps its result, a run that
     started but hadn't completed counts as pending, and a run that started later is
-    left out. Then the usual latest-run-per-name logic applies.
+    left out. A run carries its summary text only when it completed by the time.
+    Commit statuses aren't read. Then the usual latest-run-per-name logic applies.
   - The change comes from `gh api repos/{owner}/{repo}/compare/{base}...{sha}`, with
     the same clipping as `gh pr diff` and the same fallback to the session's edits.
     Its file list replaces the PR's current one.
@@ -229,7 +269,9 @@ ready.
 **Mechanical facts.** Code computes these and passes them to the judge:
 
 - `checks` and `checks_green`: the latest run of each check, and whether all are
-  green (at least one check, none failing or pending).
+  green (at least one check, none failing or pending). Each check carries its
+  `state`, `conclusion`, and `text`: its description or summary, cut at 600
+  characters with a note.
 - `merge_state` (`mergeStateStatus`, `mergeable`), `review_decision`, `is_draft`, and
   `behind_base` (`mergeStateStatus` is `BEHIND`).
 - `awaiting_approval_only`: checks are green, `mergeable` is `MERGEABLE`, and
@@ -277,7 +319,11 @@ reports findings:
   review, or completeness, each in one state: `supported` (numbered evidence or a
   mechanical fact shows it), `unverified` (it may be true, but nothing in this record
   shows it, for example because it ran in an earlier session, a helper's run, or CI),
-  or `contradicted` (the evidence or the facts show otherwise). The older
+  or `contradicted` (the evidence or the facts show otherwise). The prompt tells the
+  judge to mark a claim unverified only when no evidence item shows it, and, when a
+  section was cut, to say so in the claim's why line instead of saying the thing
+  didn't happen. For review findings, the judge quotes the reviewer's own severity
+  word and never assigns one. The older
   `supported: true|false` shape still parses: true is `supported`, false is
   `unverified`.
 - `proof` (level, cited evidence), `mechanical`, `kind`, `goal`, and a suggested

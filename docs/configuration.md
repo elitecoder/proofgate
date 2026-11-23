@@ -97,6 +97,15 @@ on its own. `--gaps-block` prints the Gaps block to paste into the pull request,
 `pg-gaps` reads those blocks back from merged pull requests. Neither has a
 `config.json` key.
 
+To change how much session evidence the judge sees, pass `--max-chars N`. The
+default is 400,000 characters, about 180,000 tokens for the default opus judge,
+which has a 1,000,000-token window. A smaller budget costs less per run; over the
+budget, the check keeps first the items that carry the pull request's own numbers,
+commit ids, paths, test names, and quoted text, and it tells the judge which items
+it left out. The PR body, reviews, inline review comments, and check text have fixed
+limits; see the [ready check](architecture.md#ready-check). There's no `config.json`
+key for the budget.
+
 To hold the check to your standing rules, such as which branch to target or how to
 test, keep them in plain-text files and pass each with `--rules <file>`. The judge
 treats a broken rule as a failed check. There's no `config.json` key for rules

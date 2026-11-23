@@ -62,8 +62,9 @@ def test_pr_is_fetched_and_reaches_the_judge(tmp_path):
         assert field in args
     prompt = seen.read_text()
     assert "TITLE: Add export" in prompt
-    assert "TAIL" in prompt and "r" * 1600 not in prompt, "review not clipped"
-    assert "b" * 12001 not in prompt, "body not clipped"
+    assert "r" * 3000 + "TAIL" in prompt, "review cut below its cap"
+    assert "b" * 20000 in prompt, "body cut below GitHub's limit"
+    assert "characters are left out" not in prompt
     facts = json.loads(out.read_text())["facts"]
     assert facts["checks_green"] is True
     assert facts["merge_state"] == {"mergeStateStatus": "CLEAN",
