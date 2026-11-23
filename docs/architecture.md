@@ -176,17 +176,33 @@ ready.
   budget (default 150,000), the check keeps the task, the last messages, every
   run-like call (test runners, browser drivers, scripts, `prove`, `curl`, `gh pr`,
   `git commit`, `git push`), then the newest other calls, and says how many it dropped.
+  With `--pr`, every call whose command, output, or description mentions
+  `pull/<number>`, the head branch, or the name of a changed file (8 characters or
+  longer) is kept too.
 - From `--pr`: `gh pr view --json ...` (title, body, commits, files, checks, reviews,
-  comments, merge state). If `gh` fails, the check goes on without the PR and records
-  the error.
+  comments, merge state). The PR comes first in the prompt, ahead of the task, and
+  the judge rules on that PR only, not on other work the session did. If `gh` fails,
+  the check goes on without the PR and records the error.
 - From each `--artifacts` dir: the file names, plus the tail of up to five `.md` files,
   newest first.
 
-**Mechanical facts.** Code computes these and passes them to the judge: the latest
-run of each check and whether all are green (`checks_green` needs at least one check
-and none failing or pending), `mergeStateStatus` and `mergeable`, `last_change_ts`
-(the later of the last edit to a file that isn't a test or doc and the last PR commit
-date), and `runs_after_last_change` (the evidence ids that ran after it).
+**Mechanical facts.** Code computes these and passes them to the judge:
+
+- `checks` and `checks_green`: the latest run of each check, and whether all are
+  green (at least one check, none failing or pending).
+- `merge_state` (`mergeStateStatus`, `mergeable`), `review_decision`, `is_draft`, and
+  `behind_base` (`mergeStateStatus` is `BEHIND`).
+- `awaiting_approval_only`: checks are green, `mergeable` is `MERGEABLE`, and
+  `reviewDecision` is `REVIEW_REQUIRED`. The judge runs before the final human
+  review, so a missing approval is the expected state, never a failure.
+- `pr_commits`: each PR commit's date and headline, so the judge can tell a commit
+  that changes the code under proof from one that records already-proven edits.
+- `last_change_ts`: the last in-session edit to a file that isn't a test or doc. PR
+  commit dates don't count. `runs_after_last_change` lists the evidence ids that ran
+  after it.
+- `production_changed` and `production_files`: whether the change touches files that
+  aren't tests or docs, taken from the PR's files when a PR is given, else from the
+  session's edits.
 
 **The four checks.** The judge (default
 `claude -p --model sonnet --setting-sources '' --strict-mcp-config --no-session-persistence --disable-slash-commands --tools ''`,
@@ -194,20 +210,33 @@ or `ready_judge_cmd` in `config.json`, or `--judge-cmd`; 240-second timeout) rul
 on proof (a level from L0 to L4, with the level each kind of change needs),
 deferrals (each leftover gets the goal test: can the problem this change fixes still
 happen?), reviews, and mechanical state. It picks `ready`, `not_yet` with one next
-step, or `needs_you` with one question.
+step small enough for one pass (everything else goes in `also_open`), or `needs_you`
+with one question. A reproduction that calls internal code instead of the user's
+gesture or command rates L2.
 
 **Mechanical floor.** Code overrides the model. A `ready` verdict drops to `not_yet`,
-with a next step the code writes, when a PR was given and its checks aren't green;
-when a `bug_fix`, `feature`, or `tool_change` cites no proof, an id that doesn't
-exist, or a call that errored; or when every cited proof call ran before
-`last_change_ts`. Each downgrade is listed in `overrides`. A verdict without a valid
-`status` is an error, and a `not_yet` without a next step gets a generic one.
+with a next step the code writes, when any of these holds:
+
+- The kind is `docs` or `tests_only`, but `production_changed` is true. The next step
+  names up to five production files and asks for proof by use.
+- A `bug_fix`, `feature`, or `tool_change` cites no proof, an id that doesn't exist,
+  or a call that errored.
+- Every cited proof call ran before `last_change_ts`.
+- A PR was given and its checks aren't green.
+- The PR has conflicts (`mergeable` is `CONFLICTING` or `mergeStateStatus` is
+  `DIRTY`). The next step says to merge the base branch in and not to rebase.
+
+Each downgrade is listed in `overrides`; the first one becomes the next step, and the
+rest go to the front of `also_open`. A verdict without a valid `status` is an error.
+A `not_yet` without a next step, or a `needs_you` without a question, becomes
+`not_yet` with a generic "show the proof" step.
 
 **Output.** The result JSON (`status`, `goal`, `kind`, `checks`, `leftovers`,
-`next_step`, `question`, `proved_how`, `facts`, `overrides`, `judge_cmd_used`,
-`evidence_stats`) goes to `--out` and, with `--json`, to stdout. Without `--json`,
-you get a short text signal, such as `Not merge-ready yet.` followed by
-`Missing:`, `Do:`, and `Done when:` lines.
+`next_step`, `also_open`, `question`, `proved_how`, `facts`, `overrides`,
+`judge_cmd_used`, `evidence_stats`) goes to `--out` and, with `--json`, to stdout.
+Without `--json`, you get a short text signal, such as `Not merge-ready yet.`
+followed by `Missing:`, `Do:`, and `Done when:` lines, then an `Also open:` list
+when other things are still missing.
 
 **Receipt.** Only on `ready`, the check writes
 `$CLAUDE_PLUGIN_DATA/ledger/receipts/ready/<key>.json`, where the key is the

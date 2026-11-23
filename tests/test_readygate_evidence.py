@@ -144,15 +144,90 @@ def test_last_change_does_not_treat_latest_as_a_test_word(tmp_path):
     assert f["runs_after_last_change"] == []
 
 
-def test_last_change_takes_the_later_pr_commit(tmp_path):
+def test_last_change_ignores_pr_commits_but_lists_them(tmp_path):
     p = _parse(tmp_path, [("edit", "/repo/src/a.py", 2),
                           ("bash", "./run.sh", True, "ok", 3)])
-    pr = {"commits": [{"oid": "aaaa1111", "committedDate": "2026-11-20T10:05:00Z"}],
+    pr = {"commits": [{"oid": "aaaa1111bbbb", "committedDate": "2026-11-20T10:05:00Z",
+                       "messageHeadline": "record proven edits"}],
           "statusCheckRollup": []}
     f = rc.compute_facts(p, "https://x/pull/1", pr, None)
-    assert f["last_change_ts"] == "2026-11-20T10:05:00Z"
-    assert f["last_change_source"] == "pr commit aaaa1111"
-    assert f["runs_after_last_change"] == []
+    assert f["last_change_ts"] == "2026-11-20T10:02:00Z"
+    assert f["last_change_source"] == "edit /repo/src/a.py"
+    assert f["runs_after_last_change"] == ["E1"]
+    assert f["pr_commits"] == [{"oid": "aaaa1111bb", "date": "2026-11-20T10:05:00Z",
+                                "headline": "record proven edits"}]
+
+
+def test_production_changed_from_session_edits(tmp_path):
+    docs_only = _parse(tmp_path, [("edit", "/repo/README.md", 1),
+                                  ("edit", "/repo/tests/test_a.py", 2)])
+    f = rc.compute_facts(docs_only, None, None, None)
+    assert f["production_changed"] is False and f["production_files"] == []
+    p = _parse(tmp_path, [("edit", "/repo/README.md", 1),
+                          ("edit", "/repo/src/a.py", 2)])
+    f = rc.compute_facts(p, None, None, None)
+    assert f["production_changed"] is True
+    assert f["production_files"] == ["/repo/src/a.py"]
+    assert f["production_source"] == "session edits"
+
+
+def test_production_changed_prefers_pr_files(tmp_path):
+    p = _parse(tmp_path, [("edit", "/repo/src/a.py", 2)])
+    pr = {"files": [{"path": "docs/guide.md"}, {"path": "tests/test_x.py"}]}
+    f = rc.compute_facts(p, "https://x/pull/1", pr, None)
+    assert f["production_changed"] is False
+    assert f["production_source"] == "pr files"
+    pr = {"files": [{"path": "lib/core.py"}]}
+    assert rc.compute_facts(p, "https://x/pull/1", pr, None)["production_files"] == [
+        "lib/core.py"]
+
+
+def test_approval_behind_and_draft_facts(tmp_path):
+    p = _parse(tmp_path, [("bash", "ls", True, "x", 1)])
+    green = [{"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+    base = {"statusCheckRollup": green, "mergeable": "MERGEABLE",
+            "reviewDecision": "REVIEW_REQUIRED", "mergeStateStatus": "BLOCKED",
+            "isDraft": False}
+    f = rc.compute_facts(p, "https://x/pull/1", base, None)
+    assert f["awaiting_approval_only"] is True
+    assert f["behind_base"] is False and f["is_draft"] is False
+    for change in ({"reviewDecision": "APPROVED"}, {"mergeable": "CONFLICTING"},
+                   {"statusCheckRollup": []}):
+        f = rc.compute_facts(p, "https://x/pull/1", dict(base, **change), None)
+        assert f["awaiting_approval_only"] is False, change
+    f = rc.compute_facts(p, "https://x/pull/1",
+                         dict(base, mergeStateStatus="BEHIND", isDraft=True), None)
+    assert f["behind_base"] is True and f["is_draft"] is True
+
+
+# --- PR-scoped evidence ------------------------------------------------------
+
+def test_pr_terms():
+    pr = {"headRefName": "feat/export",
+          "files": [{"path": "src/export_csv.py"}, {"path": "src/a.py"}]}
+    assert rc.pr_terms("https://github.com/o/r/pull/42", pr) == [
+        "pull/42", "feat/export", "export_csv.py"]
+
+
+def test_budget_keeps_items_that_mention_the_pr(tmp_path):
+    items = [("user", "task", 0)]
+    items.append(("bash", "cat notes.txt", True, "see pull/42 " + "z" * 1300, 1))
+    items.append(("agent", "review export_csv.py", True, "z" * 1400, 2))
+    items.append(("bash", "git log feat/export", True, "z" * 1400, 3))
+    items.append(("bash", "cat a.py", True, "z" * 1400, 4))
+    for m in range(5, 30):
+        items.append(("bash", "cat file%d.txt" % m, True, "z" * 1400, m))
+    p = _parse(tmp_path, items)
+    terms = rc.pr_terms("https://github.com/o/r/pull/42", {
+        "headRefName": "feat/export",
+        "files": [{"path": "src/export_csv.py"}, {"path": "src/a.py"}]})
+    kept, _, _ = rc.select_items(p["items"], 0, 8000, terms)
+    ids = [k["id"] for k in kept]
+    assert {"E1", "E2", "E3"} <= set(ids), ids
+    assert "E4" not in ids, "a short basename (a.py) must not pin an item"
+    assert "E29" in ids, "the newest items no longer fill the budget"
+    kept, _, _ = rc.select_items(p["items"], 0, 8000)
+    assert "E1" not in {k["id"] for k in kept}
 
 
 def test_artifacts_list_files_and_tail_newest_md(tmp_path):

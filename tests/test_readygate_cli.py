@@ -66,8 +66,14 @@ def test_ready_exits_0_and_writes_a_receipt(tmp_path):
 
 
 def test_docs_change_needs_no_proof(tmp_path):
-    r, res = _run(tmp_path, verdict(kind="docs", evidence=[]))
+    tr = make_transcript(tmp_path / "t.jsonl", [
+        ("user", "Fix the typo in the guide.", 0),
+        ("edit", "/repo/docs/guide.txt", 1),
+        ("edit", "/repo/README.md", 2),
+        ("text", "Fixed the typo.", 3)])
+    r, res = _run(tmp_path, verdict(kind="docs", evidence=[]), transcript=tr)
     assert r.returncode == 0 and res["status"] == "ready"
+    assert res["facts"]["production_changed"] is False
 
 
 def test_verdict_inside_fences_and_prose_is_parsed(tmp_path):
@@ -140,13 +146,14 @@ def test_floor_proof_older_than_last_change(tmp_path):
     assert "E2" in res["next_step"]["action"]
 
 
-def test_floor_pr_commit_after_proof_makes_it_stale(tmp_path):
+def test_pr_commit_after_proof_does_not_make_it_stale(tmp_path):
     gh = fake_gh(tmp_path, pr_json([check_run("unit")], commits=[
         {"oid": "fff0001", "committedDate": ts(9), "messageHeadline": "late"}]))
     r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR],
                   path_prefix=gh)
-    assert r.returncode == 1
-    assert [o["rule"] for o in res["overrides"]] == ["proof_older_than_last_change"]
+    assert r.returncode == 0, res["overrides"]
+    assert res["facts"]["last_change_ts"] == "2026-11-20T10:02:00Z"
+    assert res["facts"]["pr_commits"][0]["headline"] == "late"
 
 
 def test_floor_never_touches_not_yet_or_needs_you(tmp_path):
@@ -240,7 +247,7 @@ def test_judge_gets_prompt_sections_and_env_guard(tmp_path):
     prompt = seen.read_text()
     assert prompt.startswith(rc.READY_PROMPT)
     pos = [prompt.index(s) for s in (
-        "=== TASK ===", "=== PULL REQUEST ===", "=== MECHANICAL FACTS ===",
+        "=== PULL REQUEST ===", "=== TASK ===", "=== MECHANICAL FACTS ===",
         "=== EVIDENCE ===", "=== LAST MESSAGES FROM THE AGENT ===")]
     assert pos == sorted(pos)
     assert "Add an export button." in prompt
@@ -293,3 +300,102 @@ def test_pg_ready_is_executable_and_not_wired_to_a_hook():
     assert os.access(ROOT / "bin" / "pg-ready", os.X_OK)
     hooks = (ROOT / "hooks" / "hooks.json").read_text()
     assert "ready" not in hooks.lower()
+
+
+# --- round 2: kind, conflicts, needs_you, also_open, prompt -------------------
+
+def test_floor_docs_kind_with_production_edits(tmp_path):
+    r, res = _run(tmp_path, verdict(kind="docs", evidence=[]))
+    assert r.returncode == 1
+    assert [o["rule"] for o in res["overrides"]] == [
+        "kind_skips_proof_but_production_changed"]
+    assert "/repo/src/export.py" in res["next_step"]["missing"]
+    assert _receipts(tmp_path) == []
+
+
+def test_floor_tests_only_kind_with_production_pr_files(tmp_path):
+    files = [{"path": "src/mod%d.py" % i, "additions": 1, "deletions": 0}
+             for i in range(7)]
+    gh = fake_gh(tmp_path, pr_json([check_run("unit")], files=files))
+    r, res = _run(tmp_path, verdict(kind="tests_only", evidence=[]),
+                  ["--pr", PR], path_prefix=gh)
+    assert r.returncode == 1
+    assert [o["rule"] for o in res["overrides"]] == [
+        "kind_skips_proof_but_production_changed"]
+    step = res["next_step"]["missing"]
+    assert "src/mod4.py" in step and "src/mod5.py" not in step
+    assert "and 2 more" in step
+
+
+def test_floor_merge_conflicts(tmp_path):
+    for over in ({"mergeable": "CONFLICTING"}, {"mergeStateStatus": "DIRTY"}):
+        gh = fake_gh(tmp_path, pr_json([check_run("unit")], **over))
+        r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR],
+                      path_prefix=gh)
+        assert r.returncode == 1, over
+        assert [o["rule"] for o in res["overrides"]] == ["merge_conflicts"]
+        assert res["next_step"]["action"] == (
+            "Merge the base branch into the PR branch and resolve the "
+            "conflicts. Don't rebase.")
+    assert _receipts(tmp_path) == []
+
+
+def test_awaiting_approval_only_can_be_ready(tmp_path):
+    gh = fake_gh(tmp_path, pr_json([check_run("unit")],
+                                   reviewDecision="REVIEW_REQUIRED",
+                                   mergeStateStatus="BLOCKED"))
+    r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR],
+                  path_prefix=gh)
+    assert r.returncode == 0, res["overrides"]
+    assert res["facts"]["awaiting_approval_only"] is True
+
+
+def test_several_downgrades_go_to_also_open(tmp_path):
+    gh = fake_gh(tmp_path, pr_json([check_run("e2e", "FAILURE")],
+                                   mergeable="CONFLICTING"))
+    r, res = _run(tmp_path, verdict(evidence=["E9"], also_open=["update the docs"]),
+                  ["--pr", PR], path_prefix=gh)
+    assert [o["rule"] for o in res["overrides"]] == [
+        "proof_evidence_invalid", "checks_not_green", "merge_conflicts"]
+    assert "E9" in res["next_step"]["missing"]
+    assert len(res["also_open"]) == 3
+    assert "e2e (failure)" in res["also_open"][0]
+    assert res["also_open"][2] == "update the docs"
+
+
+def test_needs_you_without_question_becomes_not_yet(tmp_path):
+    r, res = _run(tmp_path, verdict(status="needs_you", question=None))
+    assert r.returncode == 1
+    assert res["status"] == "not_yet"
+    assert res["next_step"] == rc.GENERIC_STEP
+    assert [o["rule"] for o in res["overrides"]] == ["needs_you_without_question"]
+
+
+def test_also_open_in_json_and_text_signal(tmp_path):
+    r, res = _run(tmp_path, verdict(status="not_yet", next_step=STEP,
+                                    also_open=["answer the review", "", 3,
+                                               "rerun lint"]))
+    assert res["also_open"] == ["answer the review", "rerun lint"]
+    assert r.stdout.splitlines() == [
+        "Not merge-ready yet.", "Missing: a real run",
+        "Do: run ./export.sh --real", "Done when: out.csv has 12 rows",
+        "Also open:", "- answer the review", "- rerun lint"]
+    r, res = _run(tmp_path, verdict(status="not_yet", next_step=STEP))
+    assert res["also_open"] == [] and "Also open:" not in r.stdout
+
+
+def test_prompt_round_two_sentences():
+    p = rc.READY_PROMPT
+    for needle in [
+        "Decide whether the work is merge-ready. When a pull request is given, judge that pull request only.",
+        "is L2, even when it runs inside the real app.",
+        "A commit made after the proof run voids the proof only when it changes the code under proof.",
+        "4. MECHANICAL. Checks are green and the branch has no conflicts.",
+        "never count 'review required', or a merge state that is blocked only by a missing approval, as a failure.",
+        "Never use needs_you for a missing approval, and never ask who should approve.",
+        "small enough to do in one pass. List everything else that is still missing in also_open",
+        '"also_open": ["<one line per other missing thing>"],',
+    ]:
+        assert needle in p, needle
+    assert "the branch can merge" not in p
+    assert p.index('"next_step"') < p.index('"also_open"') < p.index('"question"')

@@ -48,10 +48,11 @@ EXIT = {"ready": 0, "not_yet": 1, "needs_you": 3, "error": 2}
 STATUSES = ("ready", "not_yet", "needs_you")
 KINDS = ("bug_fix", "feature", "tool_change", "refactor", "tests_only", "docs")
 NO_PROOF_KINDS = {"refactor", "tests_only", "docs"}
+SKIP_PROOF_KINDS = {"tests_only", "docs"}
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 AGENT_TOOLS = {"Agent", "Task"}
 PR_FIELDS = ("title,body,commits,files,statusCheckRollup,reviewDecision,"
-             "mergeStateStatus,mergeable,headRefOid,baseRefName,isDraft,url,"
+             "mergeStateStatus,mergeable,headRefOid,headRefName,baseRefName,isDraft,url,"
              "reviews,comments")
 
 _NOT_A_USER_PROMPT = ("<task-notification", "<command-", "<local-command",
@@ -319,14 +320,38 @@ def render_edits(edits):
     return "\n".join(lines)
 
 
-def select_items(items, fixed_chars, max_chars):
-    """Return (kept_items, rendered_by_id, dropped_count)."""
+def pr_terms(pr_url, pr):
+    """Strings whose mention ties an evidence item to the pull request."""
+    terms = []
+    m = re.search(r"pull/(\d+)", pr_url or "")
+    if m:
+        terms.append("pull/" + m.group(1))
+    if pr:
+        if pr.get("headRefName"):
+            terms.append(str(pr["headRefName"]))
+        for f in pr.get("files") or []:
+            base = os.path.basename(str((f or {}).get("path") or "")) \
+                if isinstance(f, dict) else ""
+            if len(base) >= 8:
+                terms.append(base)
+    return list(dict.fromkeys(terms))
+
+
+def mentions_pr(it, terms):
+    text = it["command"] + "\n" + it["output"]
+    return any(t in text for t in terms)
+
+
+def select_items(items, fixed_chars, max_chars, terms=()):
+    """Return (kept_items, rendered_by_id, dropped_count). Over budget, keep
+    every run-like item and every item that mentions the PR, then the newest."""
     rendered = {it["id"]: render_item(it) for it in items}
     total = fixed_chars + sum(len(r) + 1 for r in rendered.values())
     if total <= max_chars:
         return list(items), rendered, 0
     keep = {it["id"] for it in items
-            if it["kind"] == "bash" and is_run_like(it["command"])}
+            if (it["kind"] == "bash" and is_run_like(it["command"]))
+            or (terms and mentions_pr(it, terms))}
     used = fixed_chars + sum(len(rendered[i]) + 1 for i in keep)
     for it in reversed(items):
         if it["id"] in keep:
@@ -525,26 +550,43 @@ def compute_facts(parsed, pr_url, pr, pr_err):
             checks, green = check_facts(pr.get("statusCheckRollup"))
         else:
             checks, green = None, False
+        p = pr or {}
         facts["checks"] = checks
         facts["checks_green"] = green
         facts["merge_state"] = {
-            "mergeStateStatus": (pr or {}).get("mergeStateStatus"),
-            "mergeable": (pr or {}).get("mergeable")}
+            "mergeStateStatus": p.get("mergeStateStatus"),
+            "mergeable": p.get("mergeable")}
+        facts["review_decision"] = p.get("reviewDecision")
+        facts["awaiting_approval_only"] = bool(
+            green and p.get("mergeable") == "MERGEABLE"
+            and p.get("reviewDecision") == "REVIEW_REQUIRED")
+        facts["behind_base"] = p.get("mergeStateStatus") == "BEHIND"
+        facts["is_draft"] = p.get("isDraft")
+        facts["pr_commits"] = [
+            {"oid": str(c.get("oid") or "")[:10], "date": c.get("committedDate"),
+             "headline": c.get("messageHeadline")}
+            for c in p.get("commits") or [] if isinstance(c, dict)]
     else:
         facts["checks"] = None
         facts["checks_green"] = None
         facts["merge_state"] = None
+
+    if pr is not None:
+        changed = [str(f.get("path") or "") for f in pr.get("files") or []
+                   if isinstance(f, dict)]
+        facts["production_source"] = "pr files"
+    else:
+        changed = [e["path"] for e in parsed["edits"]]
+        facts["production_source"] = "session edits"
+    prod = list(dict.fromkeys(p for p in changed if p and not is_test_or_doc(p)))
+    facts["production_changed"] = bool(prod)
+    facts["production_files"] = prod[:20]
 
     last, source = None, None
     for e in parsed["edits"]:
         if e["epoch"] is not None and not is_test_or_doc(e["path"]):
             if last is None or e["epoch"] >= last:
                 last, source = e["epoch"], "edit %s" % e["path"]
-    for c in (pr or {}).get("commits") or []:
-        if isinstance(c, dict):
-            ce = to_epoch(c.get("committedDate"))
-            if ce is not None and (last is None or ce > last):
-                last, source = ce, "pr commit %s" % str(c.get("oid") or "")[:10]
     facts["last_change_ts"] = iso(last) if last is not None else None
     facts["last_change_source"] = source
     facts["runs_after_last_change"] = [
@@ -556,7 +598,7 @@ def compute_facts(parsed, pr_url, pr, pr_err):
 
 # --- the judge ----------------------------------------------------------------
 
-READY_PROMPT = """You are a merge-readiness judge for work done by a coding agent. You did not write this work. You are given the task the agent was asked to do, numbered evidence of what actually ran ([E1], [E2], ...), the pull request if there is one, and mechanical facts. Decide whether the work is merge-ready. If it is not, name the ONE next step that moves it closest to merge-ready.
+READY_PROMPT = """You are a merge-readiness judge for work done by a coding agent. You did not write this work. You are given the task the agent was asked to do, numbered evidence of what actually ran ([E1], [E2], ...), the pull request if there is one, and mechanical facts. Decide whether the work is merge-ready. When a pull request is given, judge that pull request only. The session may have done other work; use it only where it bears on this pull request. The goal is the problem this pull request says it fixes. If it is not, name the ONE next step that moves it closest to merge-ready.
 
 Merge-ready means all four hold:
 
@@ -573,18 +615,20 @@ Merge-ready means all four hold:
      tool_change (a CLI, script, pipeline, prompt, or agent behavior): L3. The changed thing ran for real on a real input.
      refactor: the existing behavior tests pass after the change, and nothing user-visible changed.
      tests_only, docs: no proof needed.
+   A reproduction that triggers the behavior by calling internal code (a service method, a transaction, a store action, a function) instead of the user's gesture or command is L2, even when it runs inside the real app. If the agent already tried the user's route and showed that no user action reaches the behavior, that is not proof: choose needs_you and ask whether the change is still wanted.
+   A commit made after the proof run voids the proof only when it changes the code under proof. A commit that records already-proven edits, or a merge from the base branch, does not.
    A passing test suite is not proof by use. Evidence counts only if it appears in the numbered evidence with real output. Narration does not count. Cite the evidence ids that carry the proof.
 
 2. DEFERRALS. List every leftover the agent postponed, waived, called out of scope, called pre-existing, or left as a follow-up. Apply the goal test to each: after this change, can the problem this change says it fixes still happen (the same failure by another route, or a hole in the fix itself)? If yes, it must be fixed in this change. If no, it is a different problem and may stay as a leftover with one line that says why.
 
 3. REVIEWS. Every review finding is fixed or answered with a reason.
 
-4. MECHANICAL. Checks are green and the branch can merge. Use the mechanical facts. Do not guess. With no pull request, mark this check not applicable.
+4. MECHANICAL. Checks are green and the branch has no conflicts. Use the mechanical facts. Do not guess. With no pull request, mark this check not applicable. A missing human approval is expected, because this judge runs before the final human review: never count 'review required', or a merge state that is blocked only by a missing approval, as a failure.
 
 Choose a status:
   ready      all four hold.
-  not_yet    something is missing that the agent can do itself. Give exactly one next step: the most important missing thing. Order of importance: a leftover that fails the goal test, then proof, then reviews, then mechanical.
-  needs_you  only a person can move it: a product decision, access the agent lacks, or the agent already tried the next step and showed why it cannot be done. Ask one question.
+  not_yet    something is missing that the agent can do itself. Give exactly one next step: the single most important missing thing, small enough to do in one pass. List everything else that is still missing in also_open, most important first. Order of importance: a leftover that fails the goal test, then proof, then reviews, then mechanical.
+  needs_you  only a person can move it: a product decision, access the agent lacks, or the agent already tried the next step and showed why it cannot be done. Ask one question. Never use needs_you for a missing approval, and never ask who should approve.
 
 When evidence is missing or unclear, choose not_yet and ask for the evidence. Never choose ready on doubt.
 
@@ -603,6 +647,7 @@ Reply with ONLY one JSON object, no other text:
   },
   "leftovers": [{"item": "<one line>", "goal_test": "pass" | "fail", "why": "<one line>"}],
   "next_step": null | {"missing": "<one line>", "action": "<what to do>", "done_when": "<what done looks like>"},
+  "also_open": ["<one line per other missing thing>"],
   "question": null | "<one question for the person>",
   "proved_how": "<one line, or empty when not proven>"
 }
@@ -612,8 +657,8 @@ Reply with ONLY one JSON object, no other text:
 def build_prompt(task_text, pr_text, facts, evidence_text, last_text):
     public = {k: v for k, v in facts.items() if not k.startswith("_")}
     return (READY_PROMPT
-            + "\n=== TASK ===\n" + task_text
-            + "\n\n=== PULL REQUEST ===\n" + pr_text
+            + "\n=== PULL REQUEST ===\n" + pr_text
+            + "\n\n=== TASK ===\n" + task_text
             + "\n\n=== MECHANICAL FACTS ===\n" + json.dumps(public, indent=2)
             + "\n\n=== EVIDENCE ===\n" + evidence_text
             + "\n\n=== LAST MESSAGES FROM THE AGENT ===\n" + last_text + "\n")
@@ -724,6 +769,9 @@ def normalize_verdict(v):
         "checks": checks,
         "leftovers": leftovers,
         "next_step": v.get("next_step") if _valid_step(v.get("next_step")) else None,
+        "also_open": [x.strip() for x in v.get("also_open") or []
+                      if isinstance(x, str) and x.strip()]
+        if isinstance(v.get("also_open"), list) else [],
         "question": v.get("question") if isinstance(v.get("question"), str)
         and v.get("question").strip() else None,
         "proved_how": _str(v.get("proved_how")),
@@ -733,6 +781,11 @@ def normalize_verdict(v):
 def apply_floor(verdict, facts, items_by_id, shown_ids):
     """Downgrade an unearned 'ready'. Returns the list of overrides."""
     overrides = []
+    if verdict["status"] == "needs_you" and verdict["question"] is None:
+        verdict["status"] = "not_yet"
+        verdict["next_step"] = dict(GENERIC_STEP)
+        overrides.append({"rule": "needs_you_without_question",
+                          "detail": "the judge chose needs_you but asked no question; a generic proof step was filled in"})
     if verdict["status"] == "not_yet" and verdict["next_step"] is None:
         verdict["next_step"] = dict(GENERIC_STEP)
         overrides.append({"rule": "not_yet_without_next_step",
@@ -743,7 +796,19 @@ def apply_floor(verdict, facts, items_by_id, shown_ids):
     steps = []
     cited = verdict["checks"]["proof"]["evidence"]
     valid = [i for i in cited if i in shown_ids and items_by_id[i]["ok"] is True]
-    if verdict["kind"] not in NO_PROOF_KINDS:
+    if verdict["kind"] in SKIP_PROOF_KINDS and facts.get("production_changed"):
+        files = facts.get("production_files") or []
+        names = ", ".join(files[:5]) + (" and %d more" % (len(files) - 5)
+                                        if len(files) > 5 else "")
+        overrides.append({"rule": "kind_skips_proof_but_production_changed",
+                          "detail": "kind is %s, but production files changed (%s): %s"
+                          % (verdict["kind"], facts.get("production_source"), names)})
+        steps.append({
+            "missing": "Proof by use: the change is labeled %s, but it changes production files: %s." % (verdict["kind"], names),
+            "action": "Use the changed behavior in %s the way its user would, for real, and keep the output in the session." % names,
+            "done_when": "A successful run with real output shows the changed production code working.",
+        })
+    elif verdict["kind"] not in NO_PROOF_KINDS:
         bad = [i for i in cited if i not in valid]
         if not cited or bad:
             detail = ("no proof evidence was cited" if not cited else
@@ -784,9 +849,19 @@ def apply_floor(verdict, facts, items_by_id, shown_ids):
         steps.append({"missing": "Green checks on the PR: %s." % detail,
                       "action": action,
                       "done_when": "Every check on the PR's latest run succeeds."})
-    if overrides:
+    ms = facts.get("merge_state") or {}
+    if facts.get("pr") and (ms.get("mergeable") == "CONFLICTING"
+                            or ms.get("mergeStateStatus") == "DIRTY"):
+        overrides.append({"rule": "merge_conflicts",
+                          "detail": "mergeable is %s and mergeStateStatus is %s"
+                          % (ms.get("mergeable"), ms.get("mergeStateStatus"))})
+        steps.append({"missing": "A PR branch without merge conflicts.",
+                      "action": "Merge the base branch into the PR branch and resolve the conflicts. Don't rebase.",
+                      "done_when": "The PR shows no conflicts and mergeable is MERGEABLE."})
+    if steps:
         verdict["status"] = "not_yet"
         verdict["next_step"] = steps[0]
+        verdict["also_open"] = [s["missing"] for s in steps[1:]] + verdict["also_open"]
     return overrides
 
 
@@ -865,9 +940,12 @@ def signal_text(result):
         return "\n".join(lines)
     if st == "not_yet":
         s = result["next_step"] or GENERIC_STEP
-        return "\n".join(["Not merge-ready yet.", "Missing: %s" % s["missing"],
-                          "Do: %s" % s["action"],
-                          "Done when: %s" % s["done_when"]])
+        lines = ["Not merge-ready yet.", "Missing: %s" % s["missing"],
+                 "Do: %s" % s["action"], "Done when: %s" % s["done_when"]]
+        if result.get("also_open"):
+            lines.append("Also open:")
+            lines += ["- %s" % x for x in result["also_open"]]
+        return "\n".join(lines)
     if st == "needs_you":
         return "\n".join(["Needs a person.", "Question: %s" % (
             result["question"] or "(the judge gave no question; read the result JSON)")])
@@ -876,7 +954,7 @@ def signal_text(result):
 
 def empty_result(judge_cmd):
     return {"status": "error", "goal": "", "kind": "", "checks": {},
-            "leftovers": [], "next_step": None, "question": None,
+            "leftovers": [], "next_step": None, "also_open": [], "question": None,
             "proved_how": "", "facts": {}, "overrides": [],
             "judge_cmd_used": judge_cmd, "evidence_stats": {}}
 
@@ -918,12 +996,14 @@ def evaluate(args):
     arts_text = render_artifacts(arts)
     fixed = len(task_text) + len(last_text) + len(edits_text) + len(arts_text)
     kept, rendered, dropped = select_items(parsed["items"], fixed,
-                                           args.max_chars)
+                                           args.max_chars,
+                                           pr_terms(args.pr, pr) if args.pr else ())
     kept_ids = {it["id"] for it in kept}
     parts = []
     if dropped:
         parts.append("[%d of %d evidence items dropped to fit the %d-char budget; "
-                     "every run-like item and the newest others are kept]"
+                     "every run-like item, every item that mentions the PR, "
+                     "and the newest others are kept]"
                      % (dropped, len(parsed["items"]), args.max_chars))
     parts += [rendered[it["id"]] for it in kept] or ["(no Bash or agent calls recorded)"]
     parts.append(edits_text)

@@ -16,6 +16,7 @@ in it survives plugin updates.
     "llm_judge": true
   },
   "llm_judge_cmd": "claude -p --model haiku --setting-sources '' --strict-mcp-config --no-session-persistence --disable-slash-commands --tools ''",
+  "ready_judge_cmd": "claude -p --model sonnet --setting-sources '' --strict-mcp-config --no-session-persistence --disable-slash-commands --tools ''",
   "notify_heads": ["notify-send", "terminal-notifier"],
   "notify_window_seconds": 300,
   "scope_budget": [50, 150]
@@ -81,6 +82,17 @@ Other behavior to know:
   `git_commit`, and `test_run` recorded after each command) goes to the judge too,
   so an action from a turn that compaction trimmed out of the transcript still
   counts. The ledger never decides a verdict on its own.
+
+## The ready check (pg-ready)
+
+`pg-ready` is a command you run yourself; no hook runs it. `ready_judge_cmd` is the
+shell command it pipes its prompt into. The `--judge-cmd` flag wins over this key,
+and with neither set, the check uses the default shown above: sonnet with your
+normal sign-in and no settings, plugins, MCP servers, slash commands, or tools. The
+same `settings.json` sign-in caveat as the Stop gate applies. Unlike the Stop gate,
+the ready check never passes on a judge failure: an error, a timeout after 240
+seconds, or a reply with no valid JSON verdict exits `2`. See the
+[ready check](architecture.md#ready-check) for what it checks.
 
 ## The command gatekeeper
 
