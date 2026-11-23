@@ -11,11 +11,14 @@ All notable changes to proofgate are documented here. Format follows
 - **`pg-ready`, a standalone ready check.** It reads a session transcript, and
   optionally a PR and artifact directories, and asks a judge whether the work is
   merge-ready. If it isn't, you get the one next step, or the one question only a
-  person can answer. Code collects the numbered evidence and the mechanical facts
-  (latest run of each check, merge state, approval state, last in-session change),
-  and a mechanical floor downgrades any `ready` verdict that has red or pending
-  checks, merge conflicts, no real proof, proof older than the last change, or a
-  `docs` or `tests_only` label on a change that touches production files. A `ready`
+  person can answer. The judge rules on five checks: proof, deferrals, independent
+  review, mechanical state, and fit (the change does what was asked, on the right
+  target, and nothing more). Code collects the numbered evidence and the mechanical
+  facts (latest run of each check, merge state, approval state, last in-session
+  change), and a mechanical floor downgrades any `ready` verdict that fails one of
+  the judge's own checks, or has red or pending checks, merge conflicts, no real
+  proof, proof older than the last change, or a `docs` or `tests_only` label on a
+  change that touches production files. A `ready`
   verdict writes a receipt under `ledger/receipts/ready/`. Exit codes: `0` ready,
   `1` not yet, `3` needs a person, `2` error. No hook runs it.
 - With `--pr`, the ready check judges that PR, not the session's first task. A

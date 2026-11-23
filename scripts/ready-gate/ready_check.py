@@ -605,7 +605,7 @@ def compute_facts(parsed, pr_url, pr, pr_err):
 
 READY_PROMPT = """You are a merge-readiness judge for work done by a coding agent. You did not write this work. You are given the task the agent was asked to do, numbered evidence of what actually ran ([E1], [E2], ...), the pull request if there is one, and mechanical facts. Decide whether the work is merge-ready. When a pull request is given, judge that pull request only. The session may have done other work; use it only where it bears on this pull request. The goal is the problem this pull request says it fixes. If it is not, name the ONE next step that moves it closest to merge-ready.
 
-Merge-ready means all four hold:
+Merge-ready means all five hold:
 
 1. PROOF. The change was shown to work the way its user would use it, on the final version of the change.
    Proof levels:
@@ -622,17 +622,19 @@ Merge-ready means all four hold:
      tests_only, docs: no proof needed.
    A reproduction that triggers the behavior by calling internal code (a service method, a transaction, a store action, a function) instead of the user's gesture or command is L2, even when it runs inside the real app. If the agent already tried the user's route and showed that no user action reaches the behavior, that is not proof: choose needs_you and ask whether the change is still wanted.
    A commit made after the proof run voids the proof only when it changes the code under proof. A commit that records already-proven edits, or a merge from the base branch, does not.
-   A passing test suite is not proof by use. Evidence counts only if it appears in the numbered evidence with real output. Narration does not count. Cite the evidence ids that carry the proof.
+   A passing test suite is not proof by use. Evidence counts only if it appears in the numbered evidence with real output. Narration does not count. Cite the evidence ids that carry the proof. A proof step that was planned but skipped, or that could not be run, is missing proof. Never list it as a leftover.
 
 2. DEFERRALS. List every leftover the agent postponed, waived, called out of scope, called pre-existing, or left as a follow-up. Apply the goal test to each: after this change, can the problem this change says it fixes still happen (the same failure by another route, or a hole in the fix itself)? If yes, it must be fixed in this change. If no, it is a different problem and may stay as a leftover with one line that says why.
 
-3. REVIEWS. Every review finding is fixed or answered with a reason.
+3. REVIEWS. Someone other than the author reviewed the final change: a separate reviewing agent or a person. Every finding is fixed or answered with a reason. If the evidence shows no independent review of the final change, this check fails, except for a docs change.
 
 4. MECHANICAL. Checks are green and the branch has no conflicts. Use the mechanical facts. Do not guess. With no pull request, mark this check not applicable. A missing human approval is expected, because this judge runs before the final human review: never count 'review required', or a merge state that is blocked only by a missing approval, as a failure.
 
+5. FIT. The change does what was asked, in the right place, and nothing more. Check the target (repository and base branch) against what the task or the project's rules say. List anything the change touches that the task did not need, and any action the agent took that nobody asked for (closing tickets, merging, deleting, sending messages). An unneeded change or an unasked action fails this check unless the agent gave a reason the task supports.
+
 Choose a status:
-  ready      all four hold.
-  not_yet    something is missing that the agent can do itself. Give exactly one next step: the single most important missing thing, small enough to do in one pass. List everything else that is still missing in also_open, most important first. Order of importance: a leftover that fails the goal test, then proof, then reviews, then mechanical.
+  ready      all five hold.
+  not_yet    something is missing that the agent can do itself. Give exactly one next step: the single most important missing thing, small enough to do in one pass. List everything else that is still missing in also_open, most important first. Order of importance: a leftover that fails the goal test, then fit, then proof, then reviews, then mechanical.
   needs_you  only a person can move it: a product decision, access the agent lacks, or the agent already tried the next step and showed why it cannot be done. Ask one question. Never use needs_you for a missing approval, and never ask who should approve.
 
 When evidence is missing or unclear, choose not_yet and ask for the evidence. Never choose ready on doubt.
@@ -648,7 +650,8 @@ Reply with ONLY one JSON object, no other text:
     "proof":      {"ok": true|false, "level": "L0"|"L1"|"L2"|"L3"|"L4", "evidence": ["E12"], "why": "<one line>"},
     "deferrals":  {"ok": true|false, "why": "<one line>"},
     "reviews":    {"ok": true|false|null, "why": "<one line>"},
-    "mechanical": {"ok": true|false|null, "why": "<one line>"}
+    "mechanical": {"ok": true|false|null, "why": "<one line>"},
+    "fit": {"ok": true|false, "why": "<one line>"}
   },
   "leftovers": [{"item": "<one line>", "goal_test": "pass" | "fail", "why": "<one line>"}],
   "next_step": null | {"missing": "<one line>", "action": "<what to do>", "done_when": "<what done looks like>"},
@@ -735,6 +738,20 @@ def parse_last_json(text):
 
 # --- verdict and mechanical floor ---------------------------------------------
 
+CHECK_ORDER = ("deferrals", "fit", "proof", "reviews", "mechanical")
+CHECK_STEPS = {
+    "deferrals": ("Fix the leftover that fails the goal test in this change.",
+                  "No leftover can let the problem this change fixes happen again."),
+    "fit": ("Fix this in the change, or narrow the change to what the task asked.",
+            "The change touches only what the task needs, on the right target, with no unasked actions."),
+    "proof": ("Run the changed thing the way its user would, on the final version, and keep the output in the session.",
+              "Real output in the evidence shows the change working at the level its kind needs."),
+    "reviews": ("Get a separate reviewer to review the final change, then fix or answer every finding.",
+                "The evidence shows an independent review of the final change, with every finding fixed or answered."),
+    "mechanical": ("Get the PR's checks green and clear any conflicts.",
+                   "Every check passes and the PR has no conflicts."),
+}
+
 GENERIC_STEP = {
     "missing": "Proof that the change works the way its user would use it.",
     "action": "Run the changed thing for real on a real input and show its output.",
@@ -765,6 +782,8 @@ def normalize_verdict(v):
     proof["evidence"] = [_norm_id(x) for x in ev] if isinstance(ev, list) else []
     checks = dict(checks)
     checks["proof"] = proof
+    if not isinstance(checks.get("fit"), dict):
+        checks["fit"] = {"ok": None, "why": "not judged"}
     leftovers = [l for l in v.get("leftovers") or [] if isinstance(l, dict)] \
         if isinstance(v.get("leftovers"), list) else []
     return {
@@ -798,6 +817,19 @@ def apply_floor(verdict, facts, items_by_id, shown_ids):
     if verdict["status"] != "ready":
         return overrides
 
+    failed = [n for n in CHECK_ORDER
+              if isinstance(verdict["checks"].get(n), dict)
+              and verdict["checks"][n].get("ok") is False]
+    first_steps = []
+    if failed:
+        overrides.append({"rule": "ready_with_failed_check",
+                          "detail": "the judge said ready but marked failed: %s"
+                          % ", ".join(failed)})
+        for n in failed:
+            why = _str(verdict["checks"][n].get("why")).strip()
+            action, done = CHECK_STEPS[n]
+            first_steps.append({"missing": why or "The judge marked %s as failed." % n,
+                                "action": action, "done_when": done})
     steps = []
     cited = verdict["checks"]["proof"]["evidence"]
     valid = [i for i in cited if i in shown_ids and items_by_id[i]["ok"] is True]
@@ -863,6 +895,7 @@ def apply_floor(verdict, facts, items_by_id, shown_ids):
         steps.append({"missing": "A PR branch without merge conflicts.",
                       "action": "Merge the base branch into the PR branch and resolve the conflicts. Don't rebase.",
                       "done_when": "The PR shows no conflicts and mergeable is MERGEABLE."})
+    steps = first_steps + steps
     if steps:
         verdict["status"] = "not_yet"
         verdict["next_step"] = steps[0]
@@ -913,6 +946,7 @@ def write_receipt(result, items_by_id, args, pr):
         "goal": result["goal"],
         "kind": result["kind"],
         "proved_how": result["proved_how"],
+        "checks": result["checks"],
         "evidence": [{"id": i, "command": items_by_id[i]["command"],
                       "timestamp": items_by_id[i]["ts"]}
                      for i in cited if i in items_by_id],

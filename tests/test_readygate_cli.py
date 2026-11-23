@@ -399,3 +399,98 @@ def test_prompt_round_two_sentences():
         assert needle in p, needle
     assert "the branch can merge" not in p
     assert p.index('"next_step"') < p.index('"also_open"') < p.index('"question"')
+
+
+# --- round 3: five checks and the generic floor -----------------------------
+
+def _failing(*names):
+    v = verdict(evidence=["E2"])
+    v["checks"]["fit"] = {"ok": True, "why": "does what was asked"}
+    for n in names:
+        v["checks"][n] = dict(v["checks"][n], ok=False, why="%s broke" % n)
+    return v
+
+
+def test_each_failed_check_alone_downgrades_ready(tmp_path):
+    for name in rc.CHECK_ORDER:
+        r, res = _run(tmp_path, _failing(name))
+        assert r.returncode == 1, name
+        assert res["status"] == "not_yet", name
+        assert [o["rule"] for o in res["overrides"]] == ["ready_with_failed_check"], name
+        assert res["next_step"]["missing"] == "%s broke" % name
+        assert res["next_step"]["action"] == rc.CHECK_STEPS[name][0]
+        assert res["next_step"]["done_when"] == rc.CHECK_STEPS[name][1]
+        assert res["also_open"] == []
+    assert _receipts(tmp_path) == []
+
+
+def test_failed_checks_order_and_also_open(tmp_path):
+    v = _failing("mechanical", "reviews", "fit")
+    v["also_open"] = ["judge item"]
+    r, res = _run(tmp_path, v)
+    assert r.returncode == 1
+    assert res["next_step"]["missing"] == "fit broke"
+    assert res["next_step"]["action"] == (
+        "Fix this in the change, or narrow the change to what the task asked.")
+    assert res["also_open"] == ["reviews broke", "mechanical broke", "judge item"]
+    assert "Also open:" in r.stdout and "- reviews broke" in r.stdout
+
+
+def test_deferrals_outrank_fit(tmp_path):
+    r, res = _run(tmp_path, _failing("fit", "deferrals"))
+    assert res["next_step"]["missing"] == "deferrals broke"
+    assert res["also_open"] == ["fit broke"]
+
+
+def test_failed_check_goes_before_code_floor_steps(tmp_path):
+    v = _failing("reviews")
+    v["checks"]["proof"]["evidence"] = ["E99"]
+    r, res = _run(tmp_path, v)
+    assert [o["rule"] for o in res["overrides"]] == [
+        "ready_with_failed_check", "proof_evidence_invalid"]
+    assert res["next_step"]["missing"] == "reviews broke"
+    assert "E99" in res["also_open"][0]
+
+
+def test_null_checks_do_not_downgrade(tmp_path):
+    v = verdict(evidence=["E2"])
+    v["checks"]["fit"] = {"ok": None, "why": "n/a"}
+    r, res = _run(tmp_path, v)
+    assert r.returncode == 0 and res["overrides"] == []
+
+
+def test_verdict_without_fit_still_parses(tmp_path):
+    v = verdict(evidence=["E2"])
+    assert "fit" not in v["checks"]
+    r, res = _run(tmp_path, v)
+    assert r.returncode == 0, res
+    assert res["checks"]["fit"] == {"ok": None, "why": "not judged"}
+
+
+def test_fit_reaches_json_and_receipt(tmp_path):
+    v = verdict(evidence=["E2"])
+    v["checks"]["fit"] = {"ok": True, "why": "only the export button changed"}
+    r, res = _run(tmp_path, v)
+    assert r.returncode == 0
+    assert res["checks"]["fit"] == {"ok": True, "why": "only the export button changed"}
+    [rec] = _receipts(tmp_path)
+    assert json.loads(rec.read_text())["checks"]["fit"]["why"] == (
+        "only the export button changed")
+
+
+def test_prompt_round_three_sentences():
+    p = rc.READY_PROMPT
+    for needle in [
+        "Merge-ready means all five hold:",
+        "A proof step that was planned but skipped, or that could not be run, is missing proof. Never list it as a leftover.",
+        "3. REVIEWS. Someone other than the author reviewed the final change: a separate reviewing agent or a person.",
+        "If the evidence shows no independent review of the final change, this check fails, except for a docs change.",
+        "5. FIT. The change does what was asked, in the right place, and nothing more.",
+        "An unneeded change or an unasked action fails this check unless the agent gave a reason the task supports.",
+        "Order of importance: a leftover that fails the goal test, then fit, then proof, then reviews, then mechanical.",
+        '"fit": {"ok": true|false, "why": "<one line>"}',
+    ]:
+        assert needle in p, needle
+    assert "all four" not in p
+    assert p.index('"mechanical"') < p.index('"fit"') < p.index('"leftovers"')
+    assert p.index("4. MECHANICAL.") < p.index("5. FIT.") < p.index("Choose a status:")

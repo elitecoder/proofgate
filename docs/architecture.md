@@ -204,12 +204,26 @@ ready.
   aren't tests or docs, taken from the PR's files when a PR is given, else from the
   session's edits.
 
-**The four checks.** The judge (default
+**The five checks.** The judge (default
 `claude -p --model sonnet --setting-sources '' --strict-mcp-config --no-session-persistence --disable-slash-commands --tools ''`,
 or `ready_judge_cmd` in `config.json`, or `--judge-cmd`; 240-second timeout) rules
-on proof (a level from L0 to L4, with the level each kind of change needs),
-deferrals (each leftover gets the goal test: can the problem this change fixes still
-happen?), reviews, and mechanical state. It picks `ready`, `not_yet` with one next
+on five checks:
+
+- **Proof:** a level from L0 to L4, with the level each kind of change needs. A
+  proof step that was skipped or couldn't run is missing proof, never a leftover.
+- **Deferrals:** each leftover gets the goal test: can the problem this change fixes
+  still happen?
+- **Reviews:** someone other than the author (a separate reviewing agent or a
+  person) reviewed the final change, and every finding is fixed or answered. Only a
+  docs change passes without one.
+- **Mechanical:** checks are green and the branch has no conflicts.
+- **Fit:** the change does what was asked, on the right repository and base branch,
+  and nothing more. A change the task didn't need, or an action nobody asked for
+  (closing tickets, merging, deleting, sending messages), fails unless the agent gave
+  a reason the task supports.
+
+A verdict without a `fit` entry is still valid; the check reads it as not judged.
+The judge picks `ready`, `not_yet` with one next
 step small enough for one pass (everything else goes in `also_open`), or `needs_you`
 with one question. A reproduction that calls internal code instead of the user's
 gesture or command rates L2.
@@ -217,6 +231,11 @@ gesture or command rates L2.
 **Mechanical floor.** Code overrides the model. A `ready` verdict drops to `not_yet`,
 with a next step the code writes, when any of these holds:
 
+- Any of the judge's own checks has `ok: false` (`ready_with_failed_check`). The
+  first failed check, in the order deferrals, fit, proof, reviews, mechanical,
+  becomes the next step: its `why` is what's missing, with a fixed action and done
+  line for that check. The other failed checks' `why` lines go to the front of
+  `also_open`.
 - The kind is `docs` or `tests_only`, but `production_changed` is true. The next step
   names up to five production files and asks for proof by use.
 - A `bug_fix`, `feature`, or `tool_change` cites no proof, an id that doesn't exist,
@@ -241,7 +260,8 @@ when other things are still missing.
 **Receipt.** Only on `ready`, the check writes
 `$CLAUDE_PLUGIN_DATA/ledger/receipts/ready/<key>.json`, where the key is the
 sanitized PR URL or, with no PR, a hash of the transcript path. It records the
-verdict, each cited proof call (id, command, timestamp), the leftovers, the PR's
+verdict and its five checks, each cited proof call (id, command, timestamp), the
+leftovers, the PR's
 head SHA, and, with `--repo-dir`, the stable `git patch-id` of the PR's diff.
 
 ## Gatekeeper: head parsing
