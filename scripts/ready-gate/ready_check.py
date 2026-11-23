@@ -11,6 +11,7 @@ talk the code into one.
 Exit codes: 0 ready, 1 not_yet, 3 needs_you, 2 error. An error is never ready.
 """
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -40,7 +41,8 @@ DEFAULT_MAX_CHARS = 400000
 TASK_CHARS = 3000
 CMD_CHARS = 400
 OUTPUT_CHARS = 1500
-AGENT_CHARS = 2500
+AGENT_CHARS = 6000
+HELPER_DEPTH = 3
 SPECIFIC_LINES_CHARS = 1500
 SPECIFIC_LINE_CHARS = 300
 SPECIFIC_MAX_ITEMS = 5
@@ -131,11 +133,13 @@ def _is_real_prompt(obj, text):
     return bool(t) and not t.startswith(_NOT_A_USER_PROMPT)
 
 
-def parse_transcript(path):
+def parse_transcript(path, helper=False):
     """Read a session transcript into ordered evidence.
 
     Returns {"task", "items", "edits", "assistant"}. Items are the numbered
-    Bash and agent calls; edits are file paths only.
+    Bash and agent calls; edits are file paths only. With helper=True, read a
+    helper's own record: its lines are all sidechain lines, and its file reads
+    are items too.
     """
     try:
         f = open(path, encoding="utf-8", errors="replace")
@@ -152,7 +156,7 @@ def parse_transcript(path):
                 obj = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(obj, dict) or obj.get("isSidechain"):
+            if not isinstance(obj, dict) or (obj.get("isSidechain") and not helper):
                 continue
             ts = obj.get("timestamp") if isinstance(obj.get("timestamp"), str) else None
             msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
@@ -160,7 +164,7 @@ def parse_transcript(path):
             kind = obj.get("type")
             if kind == "assistant":
                 _read_assistant(msg, content, ts, items, edits, assistant,
-                                by_tool_id, changes, blobs)
+                                by_tool_id, changes, blobs, helper)
             elif kind == "user":
                 _read_user(obj, content, ts, task, by_tool_id)
     return {"task": task, "items": items, "edits": edits,
@@ -168,7 +172,7 @@ def parse_transcript(path):
 
 
 def _read_assistant(msg, content, ts, items, edits, assistant, by_tool_id,
-                    changes, blobs):
+                    changes, blobs, helper=False):
     if isinstance(content, str):
         content = [{"type": "text", "text": content}]
     if not isinstance(content, list):
@@ -190,6 +194,8 @@ def _read_assistant(msg, content, ts, items, edits, assistant, by_tool_id,
                         "command": str(ti.get("description") or ""),
                         "agent_type": str(ti.get("subagent_type") or ""),
                         "agent_name": str(ti.get("name") or "")}
+            elif name == "Read" and helper:
+                item = {"kind": "read", "command": str(ti.get("file_path") or "")}
             elif name in EDIT_TOOLS:
                 p = ti.get("file_path") or ti.get("notebook_path") or ti.get("path")
                 if p:
@@ -224,6 +230,7 @@ def _read_user(obj, content, ts, task, by_tool_id):
                 if item is not None:
                     item["ok"] = not b.get("is_error", False)
                     item["output"] = _result_text(b.get("content"))
+                    item["result_ts"] = ts
                     for task_id in _LAUNCH_ID_RE.findall(item["output"]):
                         by_tool_id[("task", task_id)] = item
     if isinstance(content, str) and content.lstrip().startswith("<task-notification"):
@@ -254,6 +261,92 @@ def _read_notification(content, ts, by_tool_id):
     if status in ("failed", "error", "killed"):
         item["ok"] = False
     item["finished_ts"] = ts
+
+
+# --- helper records -----------------------------------------------------------
+
+def helpers_dir(transcript):
+    """Where Claude Code keeps the session's helper records."""
+    return os.path.join(os.path.splitext(transcript)[0], "subagents")
+
+
+def _helper_metas(folder):
+    """{launching tool-use id: (agent id, meta)} for every helper record in folder."""
+    out = {}
+    for path in sorted(glob.glob(os.path.join(folder, "agent-*.meta.json"))):
+        try:
+            with open(path, encoding="utf-8") as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            continue
+        name = os.path.basename(path)[len("agent-"):-len(".meta.json")]
+        if isinstance(meta, dict) and meta.get("toolUseId"):
+            out[meta["toolUseId"]] = (name, meta)
+    return out
+
+
+def _helper_evidence(items):
+    """A helper's run-like calls and its reads of what a run wrote or of a log."""
+    targets, keep = set(), []
+    for it in items:
+        if it["kind"] == "bash" and is_run_like(it["command"]):
+            keep.append(it)
+            targets |= _run_targets(it)
+        elif it["kind"] in ("bash", "read") and (
+                any(t in it["command"] for t in targets)
+                or (it["kind"] == "read" and it["command"].endswith(".log"))):
+            keep.append(it)
+    return keep
+
+
+def read_helpers(parsed, folder, as_of=None):
+    """Append each dispatched helper's own run evidence to parsed["items"],
+    following helpers of helpers down to HELPER_DEPTH. With `as_of`, a helper's
+    call counts only when its result came back by then. Returns the stats: the
+    helpers whose record was read and those whose record was not found, each
+    named by the evidence id that launched it."""
+    metas = _helper_metas(folder)
+    t = to_epoch(as_of) if as_of else None
+    stats = {"folder": folder, "read": [], "not_found": [], "items_added": 0}
+    queue = [(it, it["id"], 1) for it in parsed["items"] if it["kind"] == "agent"]
+    while queue:
+        launch, ref, depth = queue.pop(0)
+        found = metas.get(launch.get("tool_use_id"))
+        sub = None
+        if found is not None:
+            try:
+                sub = parse_transcript(os.path.join(folder, "agent-%s.jsonl" % found[0]),
+                                       helper=True)
+            except InputError:
+                pass
+        if sub is None:
+            stats["not_found"].append(ref)
+            continue
+        stats["read"].append(ref)
+        label = "%s (%s)" % (ref, launch["command"] or found[1].get("description")
+                                    or found[0])
+        for it in _helper_evidence(sub["items"]):
+            if t is not None and not _at_or_before(it.get("result_ts") or it["ts"], t):
+                continue
+            parsed["items"].append(dict(it, id="E%d" % (len(parsed["items"]) + 1),
+                                        helper=label))
+            stats["items_added"] += 1
+        if depth < HELPER_DEPTH:
+            queue += [(it, "%s > %s" % (ref, it["command"] or "helper"), depth + 1)
+                      for it in sub["items"] if it["kind"] == "agent"]
+    return stats
+
+
+def render_helper_stats(st):
+    lines = ["[HELPER RECORDS in %s:" % st["folder"]]
+    if st["read"]:
+        lines.append(" read for the helpers launched in %s; their run-like calls and "
+                     "reads of run output are the items marked HELPER RUN (%d added)."
+                     % (", ".join(st["read"]), st["items_added"]))
+    if st["not_found"]:
+        lines.append(" not found for the helpers launched in %s; for those, only the "
+                     "returned text is shown." % ", ".join(st["not_found"]))
+    return "".join(lines) + "]"
 
 
 # --- run-like commands --------------------------------------------------------
@@ -344,8 +437,11 @@ def _clip_keeping(text, n, specifics):
 
 def render_item(it, specifics=()):
     mark = {True: "ok", False: "error", None: "no result recorded"}[it["ok"]]
-    if it["kind"] == "bash":
-        head = "[%s] %s BASH [%s]: %s" % (it["id"], _stamp(it["ts"]), mark,
+    who = ("HELPER RUN by the helper launched in %s: " % it["helper"]
+           if it.get("helper") else "")
+    if it["kind"] in ("bash", "read"):
+        head = "[%s] %s %s%s [%s]: %s" % (it["id"], _stamp(it["ts"]), who,
+                                          it["kind"].upper(), mark,
                                           _clip(it["command"], CMD_CHARS))
         body = _clip_keeping(it["output"], OUTPUT_CHARS, specifics)
         label = "OUTPUT"
@@ -443,16 +539,22 @@ def pr_specifics(texts):
 _REDIRECT_RE = re.compile(r"(?:\d?>{1,2}|\btee(?:\s+-a)?)\s*([^\s;&|<>()]+)")
 
 
-def _run_targets(cmd):
-    return {t for t in _REDIRECT_RE.findall(cmd)
-            if not t.startswith("&") and t != "/dev/null"}
+_BG_OUTPUT_RE = re.compile(r"Output is being written to:\s*(\S+?)\.?(?=\s|$)")
+
+
+def _run_targets(it):
+    """Files a run-like call writes: its redirects, and the output file a
+    background launch prints."""
+    return {t for t in _REDIRECT_RE.findall(it["command"])
+            if not t.startswith("&") and t != "/dev/null"} | set(
+        _BG_OUTPUT_RE.findall(it["output"]))
 
 
 def select_items(items, fixed_chars, max_chars, terms=(), specifics=()):
     """Return (kept_items, rendered_by_id, dropped_count). Over budget, fill the
     budget in this order: items that carry the PR text's specifics (the most
     first), reads of a file a run-like call wrote, run-like calls, items that
-    mention the PR, then the newest others. Ties go to the newest."""
+    mention the PR, the newest others, then helper items. Ties go to the newest."""
     texts = {it["id"]: _norm_digits(it["command"] + "\n" + it["output"])
              for it in items}
     counts = {s: sum(1 for t in texts.values() if s in t) for s in specifics}
@@ -464,16 +566,18 @@ def select_items(items, fixed_chars, max_chars, terms=(), specifics=()):
         return list(items), rendered, 0
     targets, reads = set(), set()
     for it in items:
-        if it["kind"] != "bash":
+        if it["kind"] not in ("bash", "read"):
             continue
         if targets and any(t in it["command"] for t in targets):
             reads.add(it["id"])
-        if is_run_like(it["command"]):
-            targets |= _run_targets(it["command"])
+        if it["kind"] == "bash" and is_run_like(it["command"]):
+            targets |= _run_targets(it)
 
     def tier(it):
         if carried[it["id"]]:
             return 0
+        if it.get("helper"):
+            return 5
         if it["id"] in reads:
             return 1
         if it["kind"] == "bash" and is_run_like(it["command"]):
@@ -1136,6 +1240,7 @@ def compute_facts(parsed, pr_url, pr, pr_err):
         if pr is not None and not pr.get("_checks_unreadable"):
             checks, green = check_facts(pr.get("statusCheckRollup"),
                                         pr.get("_check_texts"))
+            checks["head"] = pr.get("headRefOid")
         else:
             checks, green = None, False
         p = pr or {}
@@ -1249,6 +1354,8 @@ STEP 3. CHECK THE CLAIMS. List the claims that the pull request text and the age
      unverified    it may be true, but nothing in this record shows it. The evidence may live in an earlier session, a helper's run, or a CI job. Say what is missing.
      contradicted  the evidence or the mechanical facts show otherwise. Cite the ids.
    Narration is not evidence. A claim that says exactly where its evidence lives (a run id, a link, a named earlier session) is still unverified here, but say so in its why line.
+   A helper's own run output (an evidence item marked HELPER RUN) is evidence. A helper's report text (what an AGENT item RETURNED) is narration.
+   A claim that a test suite, lint, or build passes is supported when a check in the mechanical facts with state success, on the head commit in checks.head, names that suite in its name or its text; cite it as check:<name> in the claim's evidence. A check that does not name the suite does not support the claim. A pass count in the pull request text is supported only when run output or a check's text shows that count.
    Search every evidence item, the pull request section, and each check's text before you choose a state. Mark a claim unverified only when no evidence item shows it.
    When the pull request section says its text may be newer than the as-of time, judge each claim in that text only against work done by the as-of time, and mark a claim about later work unverified, never contradicted.
    Some sections say what was left out (a line that starts "THE RECORD IS CUT", or a "cut here" or "left out" note). When a section was cut and nothing shown settles a claim, mark it unverified and say in its why line that the record was cut. Never assert that something did not happen, did not run, or does not exist when the record that would show it was cut.
@@ -1829,6 +1936,8 @@ def parse_args(argv):
                     help="print only the Gaps block")
     ap.add_argument("--judge-cmd")
     ap.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
+    ap.add_argument("--helpers-dir",
+                    help="folder of helper records (default: <transcript>/subagents)")
     args = ap.parse_args(argv)
     if args.intent_template:
         return args
@@ -1850,6 +1959,8 @@ def evaluate(args):
     result["rules_files"] = [os.path.abspath(r) for r in args.rules]
     try:
         parsed = parse_transcript(args.transcript)
+        helper_stats = read_helpers(parsed, args.helpers_dir or helpers_dir(
+            args.transcript), args.as_of)
         arts = read_artifacts(args.artifacts)
         rules_text = read_rules(args.rules)
     except InputError as e:
@@ -1904,6 +2015,8 @@ def evaluate(args):
                      % (dropped, len(parsed["items"]), args.max_chars,
                         id_ranges([it["id"] for it in parsed["items"]
                                    if it["id"] not in kept_ids])))
+    if helper_stats["read"] or helper_stats["not_found"]:
+        parts.append(render_helper_stats(helper_stats))
     parts += [rendered[it["id"]] for it in kept] or ["(no Bash or agent calls recorded)"]
     parts.append(edits_text)
     if arts_text:
@@ -1924,6 +2037,7 @@ def evaluate(args):
         "agent": sum(1 for it in parsed["items"] if it["kind"] == "agent"),
         "edits": len(parsed["edits"]),
         "task_messages": len(parsed["task"]),
+        "helpers": helper_stats,
         "evidence_chars": len(task_text) + len(last_text) + len(evidence_text),
         "max_chars": args.max_chars,
         "change": change_stats,

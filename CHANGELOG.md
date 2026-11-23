@@ -54,6 +54,16 @@ All notable changes to proofgate are documented here. Format follows
   text can't be recovered, the check keeps today's text, says why in
   `as_of_text_error`, and tells the judge to mark a claim about later work
   unverified, never contradicted.
+- `pg-ready` reads each helper's own record from the `subagents` folder beside the
+  transcript (or `--helpers-dir`), following helpers of helpers three levels deep.
+  A helper's run-like calls and its reads of run output become evidence items
+  marked `HELPER RUN`, and the evidence says whose records weren't found. An
+  agent's returned text is now kept to 6,000 characters instead of 2,500.
+- A read of the output file that a background run prints now counts as that run's
+  output when the evidence budget is tight.
+- The judge counts a successful check on the head commit as support for a claim
+  that a suite, lint, or build passes, when the check names that suite. The facts
+  name that commit in `checks.head`.
 - `pg-ready --gaps-block` prints a Gaps block with a stable id per gap, ready to paste
   into the PR. Nothing writes to a PR for you.
 - **`pg-gaps`, so gaps stop getting lost.** It reads Gaps blocks back from merged PRs:

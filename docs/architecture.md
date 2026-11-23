@@ -163,7 +163,7 @@ standalone command. It isn't wired to any hook, and nothing runs it for you.
 pg-ready --transcript <session.jsonl> [--pr <PR URL>] [--repo-dir <git dir>]
          [--as-of <ISO 8601 time>] [--artifacts <dir> ...] [--rules <file> ...]
          [--out <file.json>] [--json] [--gaps-block] [--judge-cmd "<cmd>"]
-         [--max-chars N]
+         [--max-chars N] [--helpers-dir <dir>]
 pg-ready --intent-template
 ```
 
@@ -178,6 +178,26 @@ ready.
   calls are numbered `[E1]`, `[E2]`, ... with their timestamps. A background agent or
   command that reports later attaches its result to the call that launched it, by
   tool-use id or by the task id the launch printed.
+- From each helper's own record. Claude Code keeps a helper's transcript beside the
+  session, as `<session>/subagents/agent-<id>.jsonl` with an `agent-<id>.meta.json`
+  whose `toolUseId` names the `Agent` or `Task` call that launched it. Pass
+  `--helpers-dir <dir>` to read the records from another folder.
+  - For each launched helper whose record is there, the check adds the helper's
+    run-like calls and its reads of what a run wrote (a redirect target, the output
+    file a background launch prints, or a `.log` file) as evidence items marked
+    `HELPER RUN by the helper launched in E<n> (<description>)`. They go through the
+    same budget and picker as every other item: one that carries a specific ranks
+    first, and the rest rank after every item from the session itself. They count
+    in `real_runs_seen`.
+  - Helpers of helpers are followed through the same folder, three levels deep.
+  - With `--as-of`, a helper's call counts only when its result came back by that
+    time.
+  - The evidence opens with a `[HELPER RECORDS in <dir>: ...]` line that says whose
+    records were read and whose weren't found. For a helper whose record isn't
+    found, only its returned text is shown, as before. `evidence_stats.helpers`
+    carries the same lists.
+  - The prompt treats a helper's own run output as evidence and its returned text
+    as narration.
 - The evidence budget, `--max-chars` (default 400,000). The task, the last
   messages, the edit list, and the artifacts always go in. Over the budget, the check
   fills the rest in this order, newest first within each step, and skips any item
@@ -187,18 +207,21 @@ ready.
      more digits (commas ignored, so `12,345` matches `12345`), commit ids, file
      paths, test names, and quoted strings. A specific found in more than five items
      doesn't count.
-  2. Reads of a file that an earlier run-like call wrote (`> file`, `tee file`), so a
-     run's output beats the command that started it.
+  2. Reads of a file that an earlier run-like call wrote (`> file`, `tee file`, or
+     the output file a background launch prints), so a run's output beats the
+     command that started it.
   3. Run-like calls (test runners, browser drivers, scripts, `prove`, `curl`, `gh pr`,
      `git commit`, `git push`).
   4. With `--pr`, calls whose command, output, or description mentions
      `pull/<number>`, the head branch, or the name of a changed file (8 characters or
      longer).
   5. The newest other calls.
+  6. Helper run items that carry no specific, newest first.
 
   When anything is left out, the evidence starts with a `[THE RECORD IS CUT: ...]`
   line that gives the count and the ids left out. An output clipped to its
-  per-item length (1,500 characters for Bash, 2,500 for an agent) keeps its elided
+  per-item length (1,500 characters for Bash, 6,000 for an agent's returned text,
+  enough for a reviewer's full list of findings) keeps its elided
   lines that carry a specific, up to 1,500 more characters, each cut to 300
   characters centered on the specific.
 - The budget numbers. Measured on 2026-11-23 through the default judge command with
@@ -284,7 +307,11 @@ ready.
 - `checks` and `checks_green`: the latest run of each check, and whether all are
   green (at least one check, none failing or pending). Each check carries its
   `state`, `conclusion`, and `text`: its description or summary, cut at 600
-  characters with a note.
+  characters with a note. `checks.head` names the commit the checks ran on. The
+  prompt tells the judge that a claim that a suite, lint, or build passes is
+  supported by a successful check on that commit only when the check names the
+  suite in its name or text, and that a pass count needs run output or check text
+  that shows the count.
 - `merge_state` (`mergeStateStatus`, `mergeable`), `review_decision`, `is_draft`, and
   `behind_base` (`mergeStateStatus` is `BEHIND`).
 - `awaiting_approval_only`: checks are green, `mergeable` is `MERGEABLE`, and

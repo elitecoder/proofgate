@@ -106,6 +106,10 @@ it left out. The PR body, reviews, inline review comments, and check text have f
 limits; see the [ready check](architecture.md#ready-check). There's no `config.json`
 key for the budget.
 
+The check reads the records of the session's helpers from the `subagents` folder
+beside the transcript. To read them from another folder, pass `--helpers-dir <dir>`.
+There's no `config.json` key for it.
+
 To hold the check to your standing rules, such as which branch to target or how to
 test, keep them in plain-text files and pass each with `--rules <file>`. The judge
 treats a broken rule as a failed check. There's no `config.json` key for rules
