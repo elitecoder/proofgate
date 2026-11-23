@@ -68,21 +68,29 @@ def test_a_helpers_run_output_is_evidence(tmp_path):
     stats = res["evidence_stats"]["helpers"]
     assert stats["read"] == ["E1"] and stats["not_found"] == []
     assert stats["items_added"] == 3
-    assert "[HELPER RECORDS in %s: read for the helpers launched in E1;" % (
-        tmp_path / "s" / "subagents") in prompt
+    assert ("[HELPER RECORDS in %s: read for the helpers launched in E1. Their run-like "
+            "calls and reads of run output are the 3 items marked HELPER RUN; each is "
+            "evidence, so cite it.]" % (tmp_path / "s" / "subagents")) in prompt
     assert {"E2", "E4"} <= {r["id"] for r in res["facts"]["real_runs_seen"]}
 
 
-def test_a_missing_helper_record_is_named(tmp_path):
+def test_a_missing_helper_record_is_counted_but_not_flagged_to_the_judge(tmp_path):
     tr = _session(tmp_path, [("agent", "one", True, "done", 1),
                              ("agent", "two", True, "TWO RETURNED", 2)])
     make_helper(tmp_path / "s" / "subagents", "aa1", "toolu_1",
                 [("bash", "make test", True, "ok", 3)])
     res, prompt = _judge(tmp_path, tr)
     assert res["evidence_stats"]["helpers"]["not_found"] == ["E2"]
-    assert ("not found for the helpers launched in E2; for those, only the returned "
-            "text is shown.") in prompt
-    assert "TWO RETURNED" in prompt
+    assert "E2" not in prompt.split("[HELPER RECORDS in ")[1].split("]")[0]
+    assert "not found" not in prompt and "TWO RETURNED" in prompt
+
+
+def test_with_no_helper_record_on_disk_the_evidence_has_no_helper_line(tmp_path):
+    tr = _session(tmp_path, [("agent", "one", True, "ONE RETURNED", 1)])
+    res, prompt = _judge(tmp_path, tr)
+    assert res["evidence_stats"]["helpers"]["not_found"] == ["E1"]
+    assert "HELPER RECORDS" not in prompt and "HELPER RUN" not in prompt
+    assert "ONE RETURNED" in prompt
 
 
 def test_helper_records_can_live_in_another_folder(tmp_path):

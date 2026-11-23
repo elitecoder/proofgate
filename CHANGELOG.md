@@ -64,6 +64,12 @@ All notable changes to proofgate are documented here. Format follows
 - The judge counts a successful check on the head commit as support for a claim
   that a suite, lint, or build passes, when the check names that suite. The facts
   name that commit in `checks.head`.
+- `pg-ready` no longer tells the judge that a helper's returned report is
+  narration, no longer lists helpers whose record wasn't found in the prompt, and
+  no longer says that a check that doesn't name a suite can't support a claim.
+  Those lines made the judge mark claims unverified that it used to accept. A
+  helper's own run output and a named, successful check still count as evidence,
+  and a claim the judge lists twice counts once, in its worst state.
 - **A known hole in the fix goes to a person.** For each gap that defeats the
   change's claim, the judge reports `decision` (`none`, `declined`, or `accepted`),
   `decision_reason`, and `decision_evidence`. `none` blocks as `defeating_gap`, and

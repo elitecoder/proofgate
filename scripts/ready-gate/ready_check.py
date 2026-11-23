@@ -338,15 +338,10 @@ def read_helpers(parsed, folder, as_of=None):
 
 
 def render_helper_stats(st):
-    lines = ["[HELPER RECORDS in %s:" % st["folder"]]
-    if st["read"]:
-        lines.append(" read for the helpers launched in %s; their run-like calls and "
-                     "reads of run output are the items marked HELPER RUN (%d added)."
-                     % (", ".join(st["read"]), st["items_added"]))
-    if st["not_found"]:
-        lines.append(" not found for the helpers launched in %s; for those, only the "
-                     "returned text is shown." % ", ".join(st["not_found"]))
-    return "".join(lines) + "]"
+    return ("[HELPER RECORDS in %s: read for the helpers launched in %s. Their run-like "
+            "calls and reads of run output are the %d items marked HELPER RUN; each is "
+            "evidence, so cite it.]" % (st["folder"], ", ".join(st["read"]),
+                                        st["items_added"]))
 
 
 # --- run-like commands --------------------------------------------------------
@@ -1359,8 +1354,7 @@ STEP 3. CHECK THE CLAIMS. List the claims that the pull request text and the age
      unverified    it may be true, but nothing in this record shows it. The evidence may live in an earlier session, a helper's run, or a CI job. Say what is missing.
      contradicted  the evidence or the mechanical facts show otherwise. Cite the ids.
    Narration is not evidence. A claim that says exactly where its evidence lives (a run id, a link, a named earlier session) is still unverified here, but say so in its why line.
-   A helper's own run output (an evidence item marked HELPER RUN) is evidence. A helper's report text (what an AGENT item RETURNED) is narration.
-   A claim that a test suite, lint, or build passes is supported when a check in the mechanical facts with state success, on the head commit in checks.head, names that suite in its name or its text; cite it as check:<name> in the claim's evidence. A check that does not name the suite does not support the claim. A pass count in the pull request text is supported only when run output or a check's text shows that count.
+   A claim that a test suite, lint, or build passes is also supported when a check in the mechanical facts with state success, on the head commit in checks.head, names that suite in its name or its text; cite it as check:<name> in the claim's evidence.
    Search every evidence item, the pull request section, and each check's text before you choose a state. Mark a claim unverified only when no evidence item shows it.
    When the pull request section says its text may be newer than the as-of time, judge each claim in that text only against work done by the as-of time, and mark a claim about later work unverified, never contradicted.
    Some sections say what was left out (a line that starts "THE RECORD IS CUT", or a "cut here" or "left out" note). When a section was cut and nothing shown settles a claim, mark it unverified and say in its why line that the record was cut. Never assert that something did not happen, did not run, or does not exist when the record that would show it was cut.
@@ -1546,6 +1540,20 @@ def _decision_of(g):
     return out
 
 
+_STATE_RANK = {"supported": 0, "unverified": 1, "contradicted": 2}
+
+
+def _once(claims):
+    """Each claim once: the same words, ignoring case and spacing, are one claim,
+    kept in its worst state."""
+    by_key = {}
+    for c in claims:
+        key = " ".join(c["claim"].lower().split())
+        if key not in by_key or _STATE_RANK[c["state"]] > _STATE_RANK[by_key[key]["state"]]:
+            by_key[key] = c
+    return list(by_key.values())
+
+
 def normalize_verdict(v):
     proof = v.get("proof") if isinstance(v.get("proof"), dict) else {}
     mech = v.get("mechanical") if isinstance(v.get("mechanical"), dict) else {}
@@ -1560,9 +1568,9 @@ def normalize_verdict(v):
                          "source": "judge"})
             if g.get("defeats_claim") is True:
                 gaps[-1].update(_decision_of(g))
-    claims = [{"claim": _str(c.get("claim")), "state": _claim_state(c),
-               "evidence": _ids(c.get("evidence")), "why": _str(c.get("why"))}
-              for c in _dicts(v.get("claims"))]
+    claims = _once([{"claim": _str(c.get("claim")), "state": _claim_state(c),
+                     "evidence": _ids(c.get("evidence")), "why": _str(c.get("why"))}
+                    for c in _dicts(v.get("claims"))])
     return {
         "status": v.get("status"),
         "goal": _str(v.get("goal")),
@@ -2076,7 +2084,7 @@ def evaluate(args):
                      % (dropped, len(parsed["items"]), args.max_chars,
                         id_ranges([it["id"] for it in parsed["items"]
                                    if it["id"] not in kept_ids])))
-    if helper_stats["read"] or helper_stats["not_found"]:
+    if helper_stats["items_added"]:
         parts.append(render_helper_stats(helper_stats))
     parts += [rendered[it["id"]] for it in kept] or ["(no Bash or agent calls recorded)"]
     parts.append(edits_text)

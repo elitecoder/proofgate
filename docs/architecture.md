@@ -192,12 +192,12 @@ ready.
   - Helpers of helpers are followed through the same folder, three levels deep.
   - With `--as-of`, a helper's call counts only when its result came back by that
     time.
-  - The evidence opens with a `[HELPER RECORDS in <dir>: ...]` line that says whose
-    records were read and whose weren't found. For a helper whose record isn't
-    found, only its returned text is shown, as before. `evidence_stats.helpers`
-    carries the same lists.
-  - The prompt treats a helper's own run output as evidence and its returned text
-    as narration.
+  - When any helper run item was added, the evidence opens with a
+    `[HELPER RECORDS in <dir>: ...]` line that names the helpers whose records were
+    read and tells the judge that each `HELPER RUN` item is evidence. Helpers whose
+    record isn't found are listed only in `evidence_stats.helpers.not_found`, not in
+    the prompt, and their returned text is judged as it was before helper records
+    were read. With no helper run item, the prompt has no helper line at all.
 - The evidence budget, `--max-chars` (default 400,000). The task, the last
   messages, the edit list, and the artifacts always go in. Over the budget, the check
   fills the rest in this order, newest first within each step, and skips any item
@@ -308,10 +308,9 @@ ready.
   green (at least one check, none failing or pending). Each check carries its
   `state`, `conclusion`, and `text`: its description or summary, cut at 600
   characters with a note. `checks.head` names the commit the checks ran on. The
-  prompt tells the judge that a claim that a suite, lint, or build passes is
-  supported by a successful check on that commit only when the check names the
-  suite in its name or text, and that a pass count needs run output or check text
-  that shows the count.
+  prompt tells the judge that a claim that a suite, lint, or build passes is also
+  supported by a successful check on that commit that names the suite in its name or
+  text.
 - `merge_state` (`mergeStateStatus`, `mergeable`), `review_decision`, `is_draft`, and
   `behind_base` (`mergeStateStatus` is `BEHIND`).
 - `awaiting_approval_only`: checks are green, `mergeable` is `MERGEABLE`, and
@@ -366,6 +365,8 @@ reports findings:
   word and never assigns one. The older
   `supported: true|false` shape still parses: true is `supported`, false is
   `unverified`.
+- Code keeps each claim once: claims with the same words, ignoring case and
+  spacing, become one claim in the worst state any of them had.
 - `proof` (level, cited evidence), `mechanical`, `kind`, `goal`, and a suggested
   status, next step, or question.
 
