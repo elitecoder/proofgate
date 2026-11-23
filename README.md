@@ -155,6 +155,7 @@ parts that run on every prompt.
 | scope-budget | `PostToolUse` hook | Blocks once when the repo crosses 50, then 150, dirty files, and asks for a one-line scope inventory. |
 | agent-file-lint | `PostToolUse` hook | Bounces rationale prose and lines over 250 characters in `CLAUDE.md`, `AGENTS.md`, `SKILL.md`, and other agent-facing files. |
 | `/codify` | skill | Turns your correction into a gatekeeper rule, then self-tests it against a must-catch command and a near-miss. |
+| `/intent` | skill | Before any change, writes an Intent block (goal, smallest change, out of scope, target, confirmed) into the first reply and the PR text. `pg-ready` judges fit against it. |
 | `/defer` | skill | Records "later" as a DEFERRALS.md line with a concrete trigger, plus a GitHub issue when `gh` works. |
 | `/repro-test` | skill | Failing reproduction first, then the fix, a green run, and a `prove` receipt. Model-followed, not a hook. |
 | pg-ready | CLI | Asks a judge for the gaps and claims in a session's work, then decides in code whether it's merge-ready: gaps may merge when they're written down. Prints a Gaps block to paste into the PR. Standalone; no hook runs it. |

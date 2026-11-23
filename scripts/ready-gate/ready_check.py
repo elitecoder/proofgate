@@ -25,6 +25,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "verify-gate"))
 sys.path.insert(0, _HERE)
 import gaps as gapslib  # noqa: E402
+import intent as intentlib  # noqa: E402
 import pg_common as pg  # noqa: E402
 from stop_gate import _clip, _result_text  # noqa: E402
 
@@ -133,7 +134,7 @@ def parse_transcript(path):
         f = open(path, encoding="utf-8", errors="replace")
     except OSError as e:
         raise InputError("cannot read transcript %s: %s" % (path, e))
-    task, items, edits, assistant, changes = [], [], [], [], []
+    task, items, edits, assistant, changes, blobs = [], [], [], [], [], []
     by_tool_id = {}
     with f:
         for line in f:
@@ -152,15 +153,15 @@ def parse_transcript(path):
             kind = obj.get("type")
             if kind == "assistant":
                 _read_assistant(msg, content, ts, items, edits, assistant,
-                                by_tool_id, changes)
+                                by_tool_id, changes, blobs)
             elif kind == "user":
                 _read_user(obj, content, ts, task, by_tool_id)
     return {"task": task, "items": items, "edits": edits,
-            "assistant": assistant, "changes": changes}
+            "assistant": assistant, "changes": changes, "blobs": blobs}
 
 
 def _read_assistant(msg, content, ts, items, edits, assistant, by_tool_id,
-                    changes):
+                    changes, blobs):
     if isinstance(content, str):
         content = [{"type": "text", "text": content}]
     if not isinstance(content, list):
@@ -171,6 +172,7 @@ def _read_assistant(msg, content, ts, items, edits, assistant, by_tool_id,
             continue
         if b.get("type") == "text" and str(b.get("text") or "").strip():
             texts.append(str(b.get("text")))
+            blobs.append(texts[-1])
         elif b.get("type") == "tool_use":
             name = b.get("name") or ""
             ti = b.get("input") if isinstance(b.get("input"), dict) else {}
@@ -186,6 +188,9 @@ def _read_assistant(msg, content, ts, items, edits, assistant, by_tool_id,
                 if p:
                     edits.append({"path": str(p), "ts": ts, "epoch": to_epoch(ts)})
                     changes.append(_change_of(name, str(p), ti, ts))
+                    c = changes[-1]
+                    blobs.append(c.get("content") or "\n".join(
+                        new for _, new in c.get("pairs") or []))
                 continue
             else:
                 continue
@@ -817,6 +822,20 @@ def is_review(it):
     return "gh pr review" in cmd or ("gh pr view" in cmd and "--comments" in cmd)
 
 
+def find_intent(parsed, pr):
+    """(fields, source): the pull request body first, then the LAST Intent block
+    in any assistant text or Write/Edit content."""
+    if pr is not None:
+        found = intentlib.parse(pr.get("body"))
+        if found is not None:
+            return found, "pr"
+    for blob in reversed(parsed["blobs"]):
+        found = intentlib.parse(blob)
+        if found is not None:
+            return found, "transcript"
+    return None, None
+
+
 def compute_facts(parsed, pr_url, pr, pr_err):
     facts = {"pr": pr_url or None, "pr_error": pr_err}
     if pr_url:
@@ -889,7 +908,7 @@ def compute_facts(parsed, pr_url, pr, pr_err):
 
 # --- the judge ----------------------------------------------------------------
 
-READY_PROMPT = """You are a merge-readiness judge for work done by a coding agent. You did not write this work. You are given the pull request if there is one, rules from the person if any, the task, the change itself, mechanical facts, numbered evidence of what actually ran ([E1], [E2], ...), and the agent's last messages.
+READY_PROMPT = """You are a merge-readiness judge for work done by a coding agent. You did not write this work. You are given the pull request if there is one, the stated intent if there is one, rules from the person if any, the task, the change itself, mechanical facts, numbered evidence of what actually ran ([E1], [E2], ...), and the agent's last messages.
 
 When a pull request is given, judge that pull request only. The session may have done other work; use it only where it bears on this pull request. The goal is the problem this pull request says it fixes.
 
@@ -919,7 +938,7 @@ STEP 1. FIND THE GAPS. A gap is anything a careful reviewer would want to know i
 
   review. No one other than the author reviewed the final change (a separate reviewing agent or a person), or a review finding was neither fixed nor answered with a reason. independent_reviews_seen in the mechanical facts lists reviews that happened. A docs change or an analysis needs no review.
 
-  fit. Read THE CHANGE section: judge what was actually changed, not what the agent says it changed. A fit gap is a change that does more or less than was asked, a wrong target (repository or base branch), or a lasting action nobody asked for (merging, closing, deleting, sending, filing). Ignore how the agent organized its own work.
+  fit. Read THE CHANGE section: judge what was actually changed, not what the agent says it changed. A fit gap is a change that does more or less than was asked, a wrong target (repository or base branch), or a lasting action nobody asked for (merging, closing, deleting, sending, filing). Ignore how the agent organized its own work. If a stated intent is given, judge fit against it: the change stays within the smallest change, touches nothing listed as out of scope, and its target matches the stated target. Anything else is a fit gap. When the stated intent says it was assumed and not confirmed, do not treat that as a gap by itself.
 
   Write each gap as one plain line a stranger could check against the work. Say when it should be looked at again: an event, a date, or a condition.
 
@@ -965,9 +984,10 @@ Reply with ONLY one JSON object, no other text:
 
 
 def build_prompt(task_text, pr_text, facts, evidence_text, last_text,
-                 rules_text="", change_text=""):
+                 rules_text="", change_text="", intent_text=""):
     public = {k: v for k, v in facts.items() if not k.startswith("_")}
-    rules = ("\n\n=== RULES THE PERSON GAVE ===\n" + rules_text) if rules_text else ""
+    rules = ("\n\n=== STATED INTENT ===\n" + intent_text) if intent_text else ""
+    rules += ("\n\n=== RULES THE PERSON GAVE ===\n" + rules_text) if rules_text else ""
     return (READY_PROMPT
             + "\n=== PULL REQUEST ===\n" + pr_text
             + rules
@@ -1051,6 +1071,9 @@ BLOCKER_ORDER = ("contradicted_claim", "defeating_gap", "unverified_claim",
 TEXT_BLOCKERS = {"unverified_claim", "undocumented_gaps"}
 CLAIM_STATES = ("supported", "unverified", "contradicted")
 CODE_GAP_REVISIT = "Before this merges."
+NO_INTENT_TEXT = ("No stated intent: the goal, the smallest change, what is out of "
+                  "scope, and the target were not written down.")
+NO_INTENT_REVISIT = "before the next change to this pull request"
 
 GENERIC_STEP = {
     "missing": "Proof that the change works the way its user would use it.",
@@ -1152,6 +1175,12 @@ def code_gaps(verdict, facts, items_by_id, shown_ids):
         overrides.append({"rule": "kind_skips_proof_but_production_changed",
                           "detail": "kind is %s, but production files changed (%s): %s"
                           % (kind, facts.get("production_source"), names)})
+    if facts.get("_intent_missing"):
+        gaps.append(dict(_code_gap(NO_INTENT_TEXT), kind="fit",
+                         revisit_when=NO_INTENT_REVISIT))
+        overrides.append({"rule": "no_stated_intent",
+                          "detail": "a pull request was given, and no Intent block is "
+                                    "in its text or the transcript"})
     need = REQUIRED_LEVEL.get(kind, None if kind in NO_PROOF_KINDS else 3)
     have = _level(verdict["proof"]["level"])
     if need is None or have is None or have < need:
@@ -1227,6 +1256,9 @@ def text_step(unverified, undocumented, gaps_block):
             len(undocumented), _plural(len(undocumented), " is", "s are"),
             _plural(len(undocumented), "it", "them")))
         details.append(gaps_block)
+        if any(g["text"] == NO_INTENT_TEXT for g in undocumented):
+            details.append("Then add this Intent block to the pull request text and "
+                           "fill it in:\n\n" + intentlib.TEMPLATE)
     if unverified and undocumented:
         summary = ("Fix the text in one pass: for each claim below, cite where its "
                    "evidence lives or reword it as unverified, then add the Gaps block "
@@ -1452,7 +1484,9 @@ def parse_args(argv):
     ap = argparse.ArgumentParser(
         prog="pg-ready",
         description="Ask a judge whether a session's work is merge-ready.")
-    ap.add_argument("--transcript", required=True)
+    ap.add_argument("--transcript")
+    ap.add_argument("--intent-template", action="store_true",
+                    help="print an empty Intent block and exit")
     ap.add_argument("--pr")
     ap.add_argument("--repo-dir")
     ap.add_argument("--artifacts", nargs="+", action="extend", default=[])
@@ -1465,6 +1499,10 @@ def parse_args(argv):
     ap.add_argument("--judge-cmd")
     ap.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
     args = ap.parse_args(argv)
+    if args.intent_template:
+        return args
+    if not args.transcript:
+        ap.error("the following arguments are required: --transcript")
     if args.as_of is not None:
         if not args.pr:
             ap.error("--as-of needs --pr")
@@ -1543,12 +1581,19 @@ def evaluate(args):
         "max_chars": args.max_chars,
         "change": change_stats,
     }
+    intent, intent_source = find_intent(parsed, pr if args.pr else None)
+    facts["intent_stated"] = intent is not None
+    facts["intent_source"] = intent_source
+    facts["intent_confirmed"] = (intent or {}).get("confirmed") or None
+    facts["intent"] = intent or intentlib.empty()
+    facts["_intent_missing"] = bool(args.pr) and intent is None
     result["facts"] = {k: v for k, v in facts.items() if not k.startswith("_")}
 
     prompt = build_prompt(task_text, render_pr(args.pr, pr, pr_err, args.as_of),
                           facts,
                           evidence_text, last_text, rules_text,
-                          change_text)
+                          change_text,
+                          intentlib.render_lines(intent) if intent else "")
     t0 = time.monotonic()
     out, err = run_judge(judge_cmd, prompt, JUDGE_TIMEOUT_S)
     result["judge_seconds"] = round(time.monotonic() - t0, 1)
@@ -1577,6 +1622,9 @@ def evaluate(args):
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.intent_template:
+        print(intentlib.TEMPLATE)
+        return 0
     result, items_by_id, pr = evaluate(args)
     if result["status"] == "ready":
         try:

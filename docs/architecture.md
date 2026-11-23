@@ -164,6 +164,7 @@ pg-ready --transcript <session.jsonl> [--pr <PR URL>] [--repo-dir <git dir>]
          [--as-of <ISO 8601 time>] [--artifacts <dir> ...] [--rules <file> ...]
          [--out <file.json>] [--json] [--gaps-block] [--judge-cmd "<cmd>"]
          [--max-chars N]
+pg-ready --intent-template
 ```
 
 Exit codes: `0` ready, `1` not_yet, `3` needs_you, `2` error. An error is never
@@ -353,6 +354,40 @@ sanitized PR URL or, with no PR, a hash of the transcript path. It records the
 verdict, the proof, the claims, the gaps and the Gaps block, each cited proof call
 (id, command, timestamp), the PR's head SHA, and, with `--repo-dir`, the stable
 `git patch-id` of the PR's diff.
+
+### The stated intent
+
+Most scope and target complaints rest on what the person meant, which isn't in the
+record. So the session writes an Intent block before it changes anything (the
+`/intent` skill), and the judge rates fit against it:
+
+```
+## Intent
+<!-- proofgate:intent v1 -->
+- Goal: <the problem to solve, one line>
+- Smallest change: <the least that meets the goal>
+- Out of scope: <what this will not touch>
+- Target: <repository> into <base branch>
+- Confirmed: yes | assumed
+<!-- /proofgate:intent -->
+```
+
+- `scripts/ready-gate/intent.py` reads the five fields. Field names are
+  case-insensitive, missing fields come back empty, and `Confirmed` is `yes`,
+  `assumed`, or empty. `pg-ready --intent-template` prints an empty block.
+- `pg-ready` looks in the PR body first. If the block isn't there, it takes the last
+  block in any assistant message or `Write` or `Edit` content in the transcript.
+- The facts carry `intent_stated`, `intent_source` (`pr`, `transcript`, or null),
+  `intent_confirmed` (`yes`, `assumed`, or null), and `intent` (the five fields).
+- When there's a block, the prompt shows it under `=== STATED INTENT ===`, right after
+  the PR section. The judge treats a change beyond the smallest change, anything out
+  of scope, or a different target as a fit gap. An assumed intent isn't a gap by
+  itself.
+- When a PR is given and no block is found anywhere, code adds a `fit` gap: "No
+  stated intent: the goal, the smallest change, what is out of scope, and the target
+  were not written down." It's a text fix like any undocumented gap, and the text step
+  prints the empty Intent block after the Gaps block. It stops once the gap's id or an
+  Intent block is in the PR text. Without a PR, there's no such gap.
 
 ### Tracking gaps with pg-gaps
 

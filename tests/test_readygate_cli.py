@@ -7,7 +7,8 @@ import os
 import time
 
 from test_readygate_helpers import (
-    ROOT, check_run, claim, fake_gh, gap, judge_cmd, make_transcript, pr_json,
+    INTENT_BLOCK, ROOT, check_run, claim, fake_gh, gap, judge_cmd, make_transcript,
+    pr_json,
     ready_check as rc, run_ready, ts, verdict)
 import gaps as gapslib
 
@@ -332,7 +333,7 @@ def test_code_gap_in_the_pr_body_is_documented(tmp_path):
     assert res["blockers"] == ["undocumented_gaps"]
     assert res["gaps"][0]["id"] == gapslib.gap_id(PR, res["gaps"][0]["text"])
     gh = fake_gh(tmp_path, pr_json([check_run("unit")],
-                                   body="Adds export.\n\n" + res["gaps_block"]))
+                                   body=INTENT_BLOCK + "\n\n" + res["gaps_block"]))
     r, res = _run(tmp_path, verdict(kind="tool_change", evidence=[]), ["--pr", PR],
                   path_prefix=gh)
     assert r.returncode == 0, res["overrides"]

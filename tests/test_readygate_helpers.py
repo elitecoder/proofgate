@@ -165,6 +165,16 @@ def fake_gh(tmp_path, pr=None, fail=False, diff=None, check_runs=None,
     return d
 
 
+INTENT_BLOCK = "\n".join([
+    "## Intent", "<!-- proofgate:intent v1 -->",
+    "- Goal: let a person save the table as a CSV file",
+    "- Smallest change: one export button and its handler in src/export.py",
+    "- Out of scope: the import path and the table layout",
+    "- Target: example/app into main",
+    "- Confirmed: yes",
+    "<!-- /proofgate:intent -->"])
+
+
 def check_run(name, conclusion="SUCCESS", status="COMPLETED", started=ts(30)):
     return {"__typename": "CheckRun", "name": name, "status": status,
             "conclusion": conclusion, "startedAt": started,
@@ -172,7 +182,7 @@ def check_run(name, conclusion="SUCCESS", status="COMPLETED", started=ts(30)):
 
 
 def pr_json(checks, commits=None, **over):
-    p = {"title": "Add export", "body": "Adds export.", "url":
+    p = {"title": "Add export", "body": "Adds export.\n\n" + INTENT_BLOCK, "url":
          "https://github.com/example/app/pull/7",
          "commits": commits if commits is not None else [
              {"oid": "abc1234def", "committedDate": ts(1),

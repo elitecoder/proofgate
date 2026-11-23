@@ -34,6 +34,12 @@ All notable changes to proofgate are documented here. Format follows
   unknown rather than as a conflict.
 - `/defer` refuses to defer an item that means the change doesn't do what it says,
   and adds a deferred item to the PR's Gaps block when there's a PR.
+- **A stated intent, written before the work.** The new `/intent` skill writes an
+  Intent block (goal, smallest change, out of scope, target, confirmed) into the first
+  reply and the PR text, and `pg-ready --intent-template` prints an empty one.
+  `pg-ready` reads the block from the PR body or the transcript, shows it to the judge,
+  and the judge rates fit against it. A PR with no block anywhere gets a text-only
+  `fit` gap that asks for one.
 
 ## [0.3.2] - 2026-11-07
 

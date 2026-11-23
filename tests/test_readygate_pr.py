@@ -2,8 +2,8 @@
 import json
 
 from test_readygate_helpers import (
-    check_run, fake_gh, judge_cmd, make_transcript, pr_json, ready_check as rc,
-    run_ready, ts, verdict)
+    INTENT_BLOCK, check_run, fake_gh, judge_cmd, make_transcript, pr_json,
+    ready_check as rc, run_ready, ts, verdict)
 
 PR = "https://github.com/example/app/pull/7"
 
@@ -48,7 +48,7 @@ def test_pr_is_fetched_and_reaches_the_judge(tmp_path):
     pr = pr_json([check_run("unit")],
                  reviews=[{"author": {"login": "rev"}, "state": "COMMENTED",
                            "submittedAt": ts(4), "body": "r" * 3000 + "TAIL"}],
-                 body="b" * 20000)
+                 body=INTENT_BLOCK + "\n" + "b" * 20000)
     gh = fake_gh(tmp_path, pr)
     seen = tmp_path / "seen.txt"
     cmd = judge_cmd(tmp_path, verdict(evidence=["E1"]), capture=seen)
@@ -93,6 +93,6 @@ def test_gh_failure_never_lets_ready_through(tmp_path):
                   tmp_path / "data", gh)
     assert r.returncode == 1
     res = json.loads(out.read_text())
-    assert res["blockers"] == ["mechanical"]
-    assert [o["rule"] for o in res["overrides"]] == ["ready_with_blockers"]
-    assert "gh pr view" in res["next_step"]["action"]
+    assert res["blockers"] == ["undocumented_gaps", "mechanical"]
+    assert "gh pr view" in res["also_open"][0]
+    assert res["facts"]["intent_stated"] is False

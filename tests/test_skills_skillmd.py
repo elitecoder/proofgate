@@ -13,7 +13,7 @@ from privacy_tokens import load_forbidden
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = REPO_ROOT / "skills"
-EXPECTED_SKILLS = ["codify", "defer", "repro-test", "reliability-audit"]
+EXPECTED_SKILLS = ["codify", "defer", "intent", "repro-test", "reliability-audit"]
 
 # Source-corpus identifiers that must never ship in the public repo. The
 # denylist is private and loaded from an uncommitted local file (see
