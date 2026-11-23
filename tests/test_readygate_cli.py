@@ -76,11 +76,12 @@ def test_no_blockers_is_ready_with_a_receipt(tmp_path):
         assert gone not in res, gone
 
 
-def test_unsupported_claim_blocks(tmp_path):
-    r, res = _run(tmp_path, verdict(claims=[claim("tested end to end", supported=False,
-                                                  evidence=[])]))
+def test_contradicted_claim_blocks(tmp_path):
+    r, res = _run(tmp_path, verdict(claims=[claim("tested end to end",
+                                                  state="contradicted")]))
     assert r.returncode == 1
-    assert res["blockers"] == ["unsupported_claim"]
+    assert res["blockers"] == ["contradicted_claim"]
+    assert res["text_only"] is False
     assert '"tested end to end"' in res["next_step"]["missing"]
     assert res["next_step"]["action"].startswith("Correct the claim")
     assert [o["rule"] for o in res["overrides"]] == ["ready_with_blockers"]
@@ -170,15 +171,18 @@ def test_awaiting_approval_only_can_be_ready(tmp_path):
 def test_blocker_order_and_also_open(tmp_path):
     gh = fake_gh(tmp_path, pr_json([check_run("e2e", "FAILURE")]))
     r, res = _run(tmp_path, verdict(
-        claims=[claim("all review findings addressed", supported=False)],
+        claims=[claim("e2e passes", state="unverified"),
+                claim("all review findings addressed", state="contradicted")],
         gaps=[gap("retry path untested", kind="proof", defeats=True, documented=False)],
         also_open=["judge item"]), ["--pr", PR], path_prefix=gh)
-    assert res["blockers"] == ["unsupported_claim", "defeating_gap",
-                               "undocumented_gaps", "mechanical"]
+    assert res["blockers"] == ["contradicted_claim", "defeating_gap",
+                               "unverified_claim", "undocumented_gaps", "mechanical"]
+    assert res["text_only"] is False
     assert '"all review findings addressed"' in res["next_step"]["missing"]
     assert len(res["also_open"]) == 4
     assert "retry path untested" in res["also_open"][0]
-    assert "not written down" in res["also_open"][1]
+    assert res["also_open"][1] == ("1 claim is not shown by this record; 1 gap is "
+                                   "not written down where the reviewer will see it.")
     assert "e2e (failure)" in res["also_open"][2]
     assert res["also_open"][3] == "judge item"
 
@@ -215,11 +219,29 @@ def test_model_not_yet_without_a_blocker_is_judge(tmp_path):
     assert res["next_step"] == rc.GENERIC_STEP and res["blockers"] == ["judge"]
 
 
-def test_model_not_yet_with_blockers_keeps_its_step(tmp_path):
+def test_model_not_yet_with_a_work_blocker_keeps_its_step(tmp_path):
+    r, res = _run(tmp_path, verdict(status="not_yet", next_step=STEP,
+                                    gaps=[gap("x", documented=False),
+                                          gap("y", defeats=True)]))
+    assert res["blockers"] == ["defeating_gap", "undocumented_gaps"]
+    assert res["text_only"] is False
+    assert res["next_step"] == STEP and res["overrides"] == []
+    assert res["next_step_by_code"] is False
+
+
+def test_model_not_yet_with_only_text_blockers_gets_the_combined_step(tmp_path):
+    r, res = _run(tmp_path, verdict(status="not_yet", next_step=STEP,
+                                    claims=[claim("CI is green", state="unverified")],
+                                    gaps=[gap("x", documented=False)]))
+    assert res["blockers"] == ["unverified_claim", "undocumented_gaps"]
+    assert res["text_only"] is True
+    assert res["next_step"] != STEP
+    assert res["next_step"]["action"].startswith("Fix the text in one pass")
+    assert [o["rule"] for o in res["overrides"]] == ["text_only_step"]
     r, res = _run(tmp_path, verdict(status="not_yet", next_step=STEP,
                                     gaps=[gap("x", documented=False)]))
-    assert res["blockers"] == ["undocumented_gaps"]
-    assert res["next_step"] == STEP and res["overrides"] == []
+    assert res["next_step"]["action"].startswith("Add this block")
+    assert [o["rule"] for o in res["overrides"]] == ["text_only_step"]
 
 
 def test_missing_lists_parse_as_empty(tmp_path):
@@ -393,19 +415,35 @@ def test_docs_change_needs_no_proof(tmp_path):
     assert res["facts"]["production_changed"] is False
 
 
-def test_prompt_is_the_round_seven_text():
+STEP3_TEXT = (
+    "STEP 3. CHECK THE CLAIMS. List the claims that the pull request text and the agent's last messages make about testing, proof, review, or completeness (for example \"tested end to end\", \"all review findings addressed\", \"no known gaps\"). Give each claim one state:\n"
+    "     supported     numbered evidence or a mechanical fact shows it. Cite the ids.\n"
+    "     unverified    it may be true, but nothing in this record shows it. The evidence may live in an earlier session, a helper's run, or a CI job. Say what is missing.\n"
+    "     contradicted  the evidence or the mechanical facts show otherwise. Cite the ids.\n"
+    "   Narration is not evidence. A claim that says exactly where its evidence lives (a run id, a link, a named earlier session) is still unverified here, but say so in its why line.\n"
+    "\nSTEP 4. MECHANICAL.")
+
+
+def test_prompt_is_the_current_text():
     p = rc.READY_PROMPT
     assert p.startswith("You are a merge-readiness judge for work done by a coding agent.")
     for needle in [
         "THE BAR. Work may merge with gaps, as long as every gap is written down where the reviewer will see it",
         "STEP 1. FIND THE GAPS.", "STEP 2. ANSWER TWO QUESTIONS FOR EACH GAP.",
         "STEP 3. CHECK THE CLAIMS.", "STEP 4. MECHANICAL.", "CHOOSE A STATUS.",
-        "3. undocumented gaps: write them into the pull request's Gaps section. Put the lines to add in the action, ready to paste.",
+        STEP3_TEXT,
         '"gaps": [{"text": "<one line>", "kind": "proof" | "leftover" | "review" | "fit", "defeats_claim": true | false, "documented": true | false, "revisit_when": "<one line>"}],',
-        '"claims": [{"claim": "<short quote>", "supported": true | false, "evidence": ["E12"], "why": "<one line>"}],',
+        '"claims": [{"claim": "<short quote>", "state": "supported" | "unverified" | "contradicted", "evidence": ["E12"], "why": "<one line>"}],\n',
+        "  ready      no claim is contradicted or unverified, no gap defeats the claim, every gap is documented, and mechanical passes or does not apply.\n",
+        "               1. a contradicted claim: correct the claim, or do the work that makes it true.\n"
+        "               2. a gap that defeats the claim: fix it in this change, or narrow the title and description to what the change really does.\n"
+        "               3. text fixes, all in one step: for each unverified claim, cite where its evidence lives or reword it as unverified; and write every undocumented gap into the pull request's Gaps section. Put the lines to add in the action, ready to paste.\n"
+        "               4. mechanical: name the failing checks or the conflict.\n"
+        "             List everything else",
     ]:
         assert needle in p, needle
-    for gone in ('"checks"', '"leftovers"', "Merge-ready means", "5. FIT."):
+    for gone in ('"checks"', '"leftovers"', "Merge-ready means", "5. FIT.",
+                 "unsupported", '"supported": true', "3. undocumented gaps:"):
         assert gone not in p, gone
     assert p.endswith('"proved_how": "<one line, or empty when not proven>"\n}\n')
 
@@ -627,3 +665,82 @@ def test_non_production_paths():
                  "/repo/bin/scratch", "/repo/src/reporting/x.py",
                  "/repo/tmp/x.py", "src/app.py"]:
         assert rc.is_production(path), path
+
+
+# --- claim states and the one text step ---------------------------------------
+
+def test_claim_states_parse():
+    v = rc.normalize_verdict(verdict(claims=[
+        claim("a", state="supported"), claim("b", state="unverified"),
+        claim("c", state="contradicted"), {"claim": "d", "state": "maybe"},
+        {"claim": "e"}]))
+    assert [c["state"] for c in v["claims"]] == [
+        "supported", "unverified", "contradicted", "unverified", "unverified"]
+
+
+def test_old_boolean_claim_shape_maps():
+    v = rc.normalize_verdict(verdict(claims=[
+        {"claim": "a", "supported": True, "evidence": ["E2"], "why": "ran"},
+        {"claim": "b", "supported": False, "evidence": [], "why": "no run"}]))
+    assert [c["state"] for c in v["claims"]] == ["supported", "unverified"]
+
+
+def test_contradicted_claim_outranks_everything(tmp_path):
+    r, res = _run(tmp_path, verdict(
+        claims=[claim("a", state="unverified"), claim("no known gaps",
+                                                      state="contradicted")],
+        gaps=[gap("b", defeats=True, documented=False)],
+        mechanical={"ok": False, "why": "red"}))
+    assert res["blockers"][0] == "contradicted_claim"
+    assert '"no known gaps"' in res["next_step"]["missing"]
+
+
+def test_unverified_claims_and_gaps_share_one_step(tmp_path):
+    g = gap("no browser run of the export button", kind="proof", documented=False)
+    r, res = _run(tmp_path, verdict(
+        claims=[claim("e2e passes", state="unverified",
+                      why="the e2e run is in CI job 4411, not in this record"),
+                claim("reviewed", state="unverified"), claim("ran for real")],
+        gaps=[g, DOCUMENTED]))
+    assert r.returncode == 1
+    assert res["blockers"] == ["unverified_claim", "undocumented_gaps"]
+    assert res["text_only"] is True and res["next_step_by_code"] is True
+    assert res["also_open"] == []
+    step = res["next_step"]
+    assert step["missing"] == ("2 claims are not shown by this record; 1 gap is not "
+                               "written down where the reviewer will see it.")
+    assert '- "e2e passes" (the e2e run is in CI job 4411, not in this record)' \
+        in step["action"]
+    assert '- "reviewed"' in step["action"] and '"ran for real"' not in step["action"]
+    assert step["action"].endswith(res["gaps_block"])
+    assert step["done_when"] == (
+        "Every listed claim cites where its evidence lives or says it is unverified "
+        "and the pull request text (or your last message) carries every gap id in "
+        "the block.")
+    lines = r.stdout.splitlines()
+    assert lines[0] == "Not merge-ready yet."
+    assert lines[2].startswith("Do: Fix the text in one pass")
+    assert lines[3].startswith("Done when: Every listed claim")
+    assert lines[4] == "" and lines[5] == "Claims to cite or reword:"
+    assert r.stdout.rstrip("\n").endswith(res["gaps_block"])
+
+
+def test_unverified_claims_alone_are_text_only(tmp_path):
+    r, res = _run(tmp_path, verdict(claims=[claim("e2e passes", state="unverified")]))
+    assert res["blockers"] == ["unverified_claim"] and res["text_only"] is True
+    assert res["next_step"]["action"].startswith("For each claim below, cite")
+    assert "## Gaps" not in res["next_step"]["action"]
+    assert r.stdout.splitlines()[5:] == [
+        "Claims to cite or reword:", '- "e2e passes" (nothing in this record shows it)']
+
+
+def test_a_work_blocker_makes_text_only_false(tmp_path):
+    gh = fake_gh(tmp_path, pr_json([check_run("e2e", "FAILURE")]))
+    r, res = _run(tmp_path, verdict(claims=[claim("e2e passes", state="unverified")]),
+                  ["--pr", PR], path_prefix=gh)
+    assert res["blockers"] == ["unverified_claim", "mechanical"]
+    assert res["text_only"] is False
+    assert res["next_step"]["action"].startswith("For each claim below, cite")
+    assert "e2e (failure)" in res["also_open"][0]
+    r, res = _run(tmp_path, verdict(evidence=["E2"]))
+    assert res["blockers"] == [] and res["text_only"] is False

@@ -273,20 +273,30 @@ reports findings:
   says), whether it's `documented` (in the PR text, or in the last message with no
   PR), and when to look at it again.
 - `claims`: what the PR text and the last messages claim about testing, proof,
-  review, or completeness, each marked `supported` only by numbered evidence or
-  mechanical facts.
+  review, or completeness, each in one state: `supported` (numbered evidence or a
+  mechanical fact shows it), `unverified` (it may be true, but nothing in this record
+  shows it, for example because it ran in an earlier session, a helper's run, or CI),
+  or `contradicted` (the evidence or the facts show otherwise). The older
+  `supported: true|false` shape still parses: true is `supported`, false is
+  `unverified`.
 - `proof` (level, cited evidence), `mechanical`, `kind`, `goal`, and a suggested
   status, next step, or question.
 
 **Code decides the status.** From those findings, code computes `blockers`, in this
 order:
 
-1. `unsupported_claim`: a claim with `supported: false`.
+1. `contradicted_claim`: a claim in the `contradicted` state.
 2. `defeating_gap`: a gap with `defeats_claim: true`.
-3. `undocumented_gaps`: a gap with `documented: false`.
-4. `mechanical`: red, pending, or unreadable checks, merge conflicts (`mergeable` is
+3. `unverified_claim`: a claim in the `unverified` state.
+4. `undocumented_gaps`: a gap with `documented: false`.
+5. `mechanical`: red, pending, or unreadable checks, merge conflicts (`mergeable` is
    `CONFLICTING` or `mergeStateStatus` is `DIRTY`; null is unknown, never a
    conflict), or `mechanical.ok: false`.
+
+`unverified_claim` and `undocumented_gaps` are text fixes: the work may be fine, and
+only the words need to change. They share one step, which lists each unverified
+claim to cite (where its evidence lives) or reword as unverified, then gives the Gaps
+block to paste. `text_only` in the result is true when every blocker is a text fix.
 
 Code adds its own proof gaps (`kind: proof`, `documented: false`,
 `defeats_claim: false`), each recorded in `overrides`:
@@ -304,7 +314,10 @@ counts as documented. Then:
 - Otherwise the work is `ready` when `blockers` is empty and `not_yet` when it isn't.
 - When the judge said `ready` but blockers exist, code writes the next step for the
   first blocker, puts the rest in `also_open`, and records `ready_with_blockers`.
-  For `undocumented_gaps`, the action carries the Gaps block, ready to paste.
+  The text-fix step carries the claims to fix and the Gaps block, ready to paste.
+- When the judge said `not_yet` and every blocker is a text fix, code replaces the
+  judge's step with the one combined text step and records `text_only_step`.
+  Otherwise the judge's own step stands. `next_step_by_code` says which you got.
 - When the judge said `not_yet` (or `needs_you` without a question) and code finds
   no blocker, the status stays `not_yet` with `blockers: ["judge"]`.
 - A verdict without a valid `status` is an error.
@@ -323,13 +336,15 @@ SHA-1 of `<PR URL or transcript path>|<gap text, lowercased, whitespace collapse
 `pg-ready --gaps-block` prints only that block. No command writes to a PR; you or
 the agent paste the block into the PR's Gaps section.
 
-**Output.** The result JSON (`status`, `blockers`, `goal`, `kind`, `proof`, `gaps`
+**Output.** The result JSON (`status`, `blockers`, `text_only`, `goal`, `kind`,
+`proof`, `gaps`
 with ids, `claims`, `mechanical`, `next_step`, `also_open`, `question`,
-`proved_how`, `gaps_block`, `facts`, `overrides`, `evidence_stats`, `rules_files`,
+`proved_how`, `gaps_block`, `next_step_by_code`, `facts`, `overrides`,
+`evidence_stats`, `rules_files`,
 `judge_cmd_used`, `judge_seconds`) goes to `--out` and, with `--json`, to stdout.
 Without `--json`, you get a short text signal: `Not merge-ready yet.` followed by
-`Missing:`, `Do:`, and `Done when:` lines, the Gaps block when the first blocker is
-`undocumented_gaps`, then an `Also open:` list. A ready signal lists each written-down
+`Missing:`, `Do:`, and `Done when:` lines; when the step is the code-built text fix,
+the claims to cite or reword and the Gaps block follow; then an `Also open:` list. A ready signal lists each written-down
 gap.
 
 **Receipt.** Only on `ready`, the check writes

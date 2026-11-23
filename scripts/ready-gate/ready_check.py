@@ -927,16 +927,20 @@ STEP 2. ANSWER TWO QUESTIONS FOR EACH GAP.
   defeats_claim: with this gap, can the problem this change says it fixes still happen (the same failure by another route, or a hole in the fix itself), or does the change not do what its title and description say?
   documented: is this gap already written down where the reviewer will see it? With a pull request, that means in the pull request text: its Gaps section, or any section that lists known gaps, limits, or follow-ups. Without a pull request, it means in the agent's last message. A gap mentioned only in passing during the session is not documented.
 
-STEP 3. CHECK THE CLAIMS. List the claims that the pull request text and the agent's last messages make about testing, proof, review, or completeness (for example "tested end to end", "all review findings addressed", "no known gaps"). A claim is supported only by numbered evidence or mechanical facts. Cite the evidence ids. Narration does not count.
+STEP 3. CHECK THE CLAIMS. List the claims that the pull request text and the agent's last messages make about testing, proof, review, or completeness (for example "tested end to end", "all review findings addressed", "no known gaps"). Give each claim one state:
+     supported     numbered evidence or a mechanical fact shows it. Cite the ids.
+     unverified    it may be true, but nothing in this record shows it. The evidence may live in an earlier session, a helper's run, or a CI job. Say what is missing.
+     contradicted  the evidence or the mechanical facts show otherwise. Cite the ids.
+   Narration is not evidence. A claim that says exactly where its evidence lives (a run id, a link, a named earlier session) is still unverified here, but say so in its why line.
 
 STEP 4. MECHANICAL. Checks are green and the branch has no conflicts. Use the mechanical facts. Do not guess. With no pull request, this does not apply. A missing human approval is expected, because this judge runs before the final human review. When the mechanical facts say the merge state is unknown, judge mechanical on the check results alone.
 
 CHOOSE A STATUS.
-  ready      no unsupported claim, no gap defeats the claim, every gap is documented, and mechanical passes or does not apply.
+  ready      no claim is contradicted or unverified, no gap defeats the claim, every gap is documented, and mechanical passes or does not apply.
   not_yet    something is missing that the agent can do itself. Give exactly one next step, the first that applies:
-               1. an unsupported claim: correct the claim, or produce the evidence for it.
+               1. a contradicted claim: correct the claim, or do the work that makes it true.
                2. a gap that defeats the claim: fix it in this change, or narrow the title and description to what the change really does.
-               3. undocumented gaps: write them into the pull request's Gaps section. Put the lines to add in the action, ready to paste.
+               3. text fixes, all in one step: for each unverified claim, cite where its evidence lives or reword it as unverified; and write every undocumented gap into the pull request's Gaps section. Put the lines to add in the action, ready to paste.
                4. mechanical: name the failing checks or the conflict.
              List everything else that would still block in also_open.
   needs_you  only a person can move it: a product decision, access the agent lacks, or the agent already tried the next step and showed why it cannot be done. Ask one question. Never use needs_you for a missing approval. If any step remains that the agent can take itself, choose not_yet.
@@ -950,7 +954,7 @@ Reply with ONLY one JSON object, no other text:
   "kind": "bug_fix" | "feature" | "tool_change" | "refactor" | "tests_only" | "docs" | "analysis",
   "proof": {"level": "L0" | "L1" | "L2" | "L3" | "L4", "evidence": ["E12"], "why": "<one line>"},
   "gaps": [{"text": "<one line>", "kind": "proof" | "leftover" | "review" | "fit", "defeats_claim": true | false, "documented": true | false, "revisit_when": "<one line>"}],
-  "claims": [{"claim": "<short quote>", "supported": true | false, "evidence": ["E12"], "why": "<one line>"}],
+  "claims": [{"claim": "<short quote>", "state": "supported" | "unverified" | "contradicted", "evidence": ["E12"], "why": "<one line>"}],
   "mechanical": {"ok": true | false | null, "why": "<one line>"},
   "next_step": null | {"missing": "<one line>", "action": "<what to do>", "done_when": "<what done looks like>"},
   "also_open": ["<one line per other blocker>"],
@@ -1042,8 +1046,10 @@ def parse_last_json(text):
 
 REQUIRED_LEVEL = {"bug_fix": 4, "feature": 3, "tool_change": 3}
 GAP_KINDS = ("proof", "leftover", "review", "fit")
-BLOCKER_ORDER = ("unsupported_claim", "defeating_gap", "undocumented_gaps",
-                 "mechanical")
+BLOCKER_ORDER = ("contradicted_claim", "defeating_gap", "unverified_claim",
+                 "undocumented_gaps", "mechanical")
+TEXT_BLOCKERS = {"unverified_claim", "undocumented_gaps"}
+CLAIM_STATES = ("supported", "unverified", "contradicted")
 CODE_GAP_REVISIT = "Before this merges."
 
 GENERIC_STEP = {
@@ -1076,6 +1082,17 @@ def _dicts(v):
     return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
 
 
+def _claim_state(c):
+    """`state`, or the older `supported: true|false` shape. Anything else is
+    unverified: the claim was made, and nothing here shows it."""
+    st = c.get("state")
+    if st in CLAIM_STATES:
+        return st
+    if isinstance(c.get("supported"), bool):
+        return "supported" if c["supported"] else "unverified"
+    return "unverified"
+
+
 def normalize_verdict(v):
     proof = v.get("proof") if isinstance(v.get("proof"), dict) else {}
     mech = v.get("mechanical") if isinstance(v.get("mechanical"), dict) else {}
@@ -1088,7 +1105,7 @@ def normalize_verdict(v):
                          "documented": g.get("documented"),
                          "revisit_when": " ".join(_str(g.get("revisit_when")).split()),
                          "source": "judge"})
-    claims = [{"claim": _str(c.get("claim")), "supported": c.get("supported"),
+    claims = [{"claim": _str(c.get("claim")), "state": _claim_state(c),
                "evidence": _ids(c.get("evidence")), "why": _str(c.get("why"))}
               for c in _dicts(v.get("claims"))]
     return {
@@ -1191,40 +1208,79 @@ def _mechanical_problems(facts, mech):
     return out
 
 
+def _plural(n, one, many):
+    return one if n == 1 else many
+
+
+def text_step(unverified, undocumented, gaps_block):
+    """One step for every text-only fix: unverified claims and unwritten gaps.
+    The action's first line is a summary; the details follow a blank line."""
+    missing, details = [], []
+    if unverified:
+        missing.append("%d claim%s not shown by this record" % (
+            len(unverified), _plural(len(unverified), " is", "s are")))
+        details.append("Claims to cite or reword:\n" + "\n".join(
+            "- \"%s\" (%s)" % (c["claim"], c["why"] or "no evidence in this record")
+            for c in unverified))
+    if undocumented:
+        missing.append("%d gap%s not written down where the reviewer will see %s" % (
+            len(undocumented), _plural(len(undocumented), " is", "s are"),
+            _plural(len(undocumented), "it", "them")))
+        details.append(gaps_block)
+    if unverified and undocumented:
+        summary = ("Fix the text in one pass: for each claim below, cite where its "
+                   "evidence lives or reword it as unverified, then add the Gaps block "
+                   "below to the pull request's Gaps section, or to your last message "
+                   "when there is no pull request.")
+    elif unverified:
+        summary = ("For each claim below, cite where its evidence lives (a run id, a "
+                   "link, or a named earlier session), or reword it as unverified:")
+    else:
+        summary = ("Add this block to the pull request's Gaps section, or to your "
+                   "last message when there is no pull request:")
+    done = []
+    if unverified:
+        done.append("every listed claim cites where its evidence lives or says it is "
+                    "unverified")
+    if undocumented:
+        done.append("the pull request text (or your last message) carries every gap "
+                    "id in the block")
+    return {"missing": "; ".join(missing).capitalize() + ".",
+            "action": summary + "\n\n" + "\n\n".join(details),
+            "done_when": " and ".join(done).capitalize() + "."}
+
+
 def blocker_steps(gaps, claims, facts, mech, gaps_block):
-    """[(blocker, step)] in blocker order."""
+    """[(blocker names, step)] in blocker order. The text-only fixes share one
+    step, placed where the first of them falls."""
     steps = []
-    unsupported = [c for c in claims if c["supported"] is False]
-    if unsupported:
-        c = unsupported[0]
-        more = " (and %d more)" % (len(unsupported) - 1) if len(unsupported) > 1 else ""
-        steps.append(("unsupported_claim", {
-            "missing": "Unsupported claim: \"%s\"%s. %s" % (c["claim"], more, c["why"]),
+    contradicted = [c for c in claims if c["state"] == "contradicted"]
+    if contradicted:
+        c = contradicted[0]
+        more = " (and %d more)" % (len(contradicted) - 1) if len(contradicted) > 1 else ""
+        steps.append((("contradicted_claim",), {
+            "missing": "Contradicted claim: \"%s\"%s. %s" % (c["claim"], more, c["why"]),
             "action": "Correct the claim in the pull request text and your last "
-                      "message, or run what proves it and keep the output in the session.",
-            "done_when": "Every claim about testing, proof, review, or completeness "
-                         "is backed by numbered evidence or mechanical facts."}))
+                      "message, or do the work that makes it true.",
+            "done_when": "No claim about testing, proof, review, or completeness is "
+                         "contradicted by the evidence or the mechanical facts."}))
     defeating = [g for g in gaps if g["defeats_claim"] is True]
     if defeating:
         more = " (and %d more)" % (len(defeating) - 1) if len(defeating) > 1 else ""
-        steps.append(("defeating_gap", {
+        steps.append((("defeating_gap",), {
             "missing": "A gap defeats the change's claim: %s%s" % (defeating[0]["text"], more),
             "action": "Fix it in this change, or narrow the title and description "
                       "to what the change really does.",
             "done_when": "No listed gap lets the problem this change fixes still happen."}))
+    unverified = [c for c in claims if c["state"] == "unverified"]
     undocumented = [g for g in gaps if g["documented"] is False]
-    if undocumented:
-        steps.append(("undocumented_gaps", {
-            "missing": "%d gap%s not written down where the reviewer will see %s."
-                       % (len(undocumented), " is" if len(undocumented) == 1 else "s are",
-                          "it" if len(undocumented) == 1 else "them"),
-            "action": "Add this block to the pull request's Gaps section, or to your "
-                      "last message when there is no pull request:\n\n" + gaps_block,
-            "done_when": "The pull request text (or your last message) carries every "
-                         "gap id in the block."}))
+    names = tuple(n for n, xs in (("unverified_claim", unverified),
+                                  ("undocumented_gaps", undocumented)) if xs)
+    if names:
+        steps.append((names, text_step(unverified, undocumented, gaps_block)))
     problems = _mechanical_problems(facts, mech)
     if problems:
-        steps.append(("mechanical", {
+        steps.append((("mechanical",), {
             "missing": " ".join(p[0] for p in problems),
             "action": " ".join(p[1] for p in problems),
             "done_when": "Every check passes and the PR has no conflicts."}))
@@ -1245,7 +1301,9 @@ def decide(verdict, facts, items_by_id, shown_ids, scope, doc_text):
                                         "last message" % g["id"]})
     block = gapslib.render_block(gaps)
     steps = blocker_steps(gaps, verdict["claims"], facts, verdict["mechanical"], block)
-    blockers = [b for b, _ in steps]
+    blockers = [n for names, _ in steps for n in names]
+    text_only = bool(blockers) and set(blockers) <= TEXT_BLOCKERS
+    step_by_code = False
     model = verdict["status"]
     next_step, also_open = verdict["next_step"], list(verdict["also_open"])
     if model == "needs_you" and verdict["question"]:
@@ -1260,8 +1318,13 @@ def decide(verdict, facts, items_by_id, shown_ids, scope, doc_text):
             overrides.append({"rule": "needs_you_without_question",
                               "detail": "the judge chose needs_you but asked no question"})
         if model == "ready" or next_step is None:
-            next_step = steps[0][1]
+            next_step, step_by_code = steps[0][1], True
             also_open = [s["missing"] for _, s in steps[1:]] + also_open
+        elif text_only:
+            next_step, step_by_code = steps[0][1], True
+            overrides.append({"rule": "text_only_step",
+                              "detail": "every blocker is a text fix, so the judge's "
+                                        "step was replaced by the one combined text step"})
     elif model == "ready":
         status = "ready"
     else:
@@ -1273,8 +1336,9 @@ def decide(verdict, facts, items_by_id, shown_ids, scope, doc_text):
                                     "blocker; the judge's own step stands"})
         if next_step is None:
             next_step = dict(GENERIC_STEP)
-    return {"status": status, "blockers": blockers, "gaps": gaps,
-            "gaps_block": block, "next_step": next_step, "also_open": also_open,
+    return {"status": status, "blockers": blockers, "text_only": text_only,
+            "gaps": gaps, "gaps_block": block, "next_step": next_step,
+            "next_step_by_code": step_by_code, "also_open": also_open,
             "overrides": overrides}
 
 
@@ -1355,12 +1419,14 @@ def signal_text(result):
         return "\n".join(lines)
     if st == "not_yet":
         s = result["next_step"] or GENERIC_STEP
-        show_block = (result.get("blockers") or [None])[0] == "undocumented_gaps"
-        action = s["action"].split("\n## Gaps")[0].strip() if show_block else s["action"]
+        text_fix = (result.get("next_step_by_code")
+                    and (result.get("blockers") or [None])[0] in TEXT_BLOCKERS)
+        action, _, details = s["action"].partition("\n\n") if text_fix \
+            else (s["action"], "", "")
         lines = ["Not merge-ready yet.", "Missing: %s" % s["missing"],
                  "Do: %s" % action, "Done when: %s" % s["done_when"]]
-        if show_block:
-            lines += ["", result["gaps_block"]]
+        if details:
+            lines += ["", details]
         if result.get("also_open"):
             lines.append("Also open:")
             lines += ["- %s" % x for x in result["also_open"]]
@@ -1372,7 +1438,8 @@ def signal_text(result):
 
 
 def empty_result(judge_cmd):
-    return {"status": "error", "blockers": [], "goal": "", "kind": "",
+    return {"status": "error", "blockers": [], "text_only": False,
+            "next_step_by_code": False, "goal": "", "kind": "",
             "proof": {"level": "", "evidence": [], "why": ""}, "gaps": [],
             "claims": [], "mechanical": {"ok": None, "why": ""},
             "next_step": None, "also_open": [], "question": None,

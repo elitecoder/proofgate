@@ -102,9 +102,11 @@ def gap(text, kind="leftover", defeats=False, documented=True,
             "documented": documented, "revisit_when": revisit}
 
 
-def claim(text, supported=True, evidence=("E2",)):
-    return {"claim": text, "supported": supported, "evidence": list(evidence),
-            "why": "the run shows it" if supported else "nothing ran for it"}
+def claim(text, state="supported", evidence=("E2",), why=None):
+    return {"claim": text, "state": state, "evidence": list(evidence),
+            "why": why or {"supported": "the run shows it",
+                           "unverified": "nothing in this record shows it",
+                           "contradicted": "the run failed"}.get(state, "")}
 
 
 def judge_cmd(tmp_path, reply, capture=None):

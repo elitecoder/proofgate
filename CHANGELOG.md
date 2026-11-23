@@ -13,9 +13,12 @@ All notable changes to proofgate are documented here. Format follows
   shows a judge (opus by default) the change itself, numbered evidence, and facts
   computed in code. The bar: work may merge with gaps, as long as every gap is
   written down where the reviewer will see it and no claim goes beyond the evidence.
-  The judge only reports gaps (proof, leftover, review, fit) and checks claims; code
-  decides the status from four blockers: an unsupported claim, a gap that defeats the
-  change's claim, an undocumented gap, or red checks and conflicts. Code adds its own
+  The judge only reports gaps (proof, leftover, review, fit) and marks each claim
+  supported, unverified, or contradicted; code decides the status from five blockers:
+  a contradicted claim, a gap that defeats the change's claim, an unverified claim, an
+  undocumented gap, or red checks and conflicts. Unverified claims and undocumented
+  gaps are text fixes: they share one step that lists the claims to cite or reword
+  and the Gaps block to paste, and `text_only` says when that's all that's left. Code adds its own
   proof gaps when cited proof is missing, errored, or older than the last change, or
   when a `docs`, `tests_only`, or `analysis` change touches production files. Exit
   codes: `0` ready, `1` not yet, `3` needs a person, `2` error. A `ready` verdict
