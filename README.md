@@ -157,6 +157,7 @@ parts that run on every prompt.
 | `/codify` | skill | Turns your correction into a gatekeeper rule, then self-tests it against a must-catch command and a near-miss. |
 | `/defer` | skill | Records "later" as a DEFERRALS.md line with a concrete trigger, plus a GitHub issue when `gh` works. |
 | `/repro-test` | skill | Failing reproduction first, then the fix, a green run, and a `prove` receipt. Model-followed, not a hook. |
+| pg-ready | CLI | Asks a judge whether a session's work is merge-ready and, if not, for the one next step. Code checks the proof, CI, and timing, and can overrule a "ready". Standalone; no hook runs it. |
 | prove, prove-cov | CLI | Record a receipt when a command exits 0 with output; `prove-cov` also records which files executed lines. Their output lands in the transcript the judge reads. |
 | `/reliability-audit` | skill | Mines your local transcripts, clusters your failure modes, and measures candidate rules against your own commands. |
 

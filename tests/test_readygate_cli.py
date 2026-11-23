@@ -1,0 +1,295 @@
+"""Ready check: the judge plumbing, the mechanical floor, receipts, and the
+text signal. The judge is a stub shell command, so these tests are hermetic."""
+import json
+import os
+import time
+
+from test_readygate_helpers import (
+    ROOT, check_run, fake_gh, judge_cmd, make_transcript, pr_json,
+    ready_check as rc, run_ready, ts, verdict)
+
+PR = "https://github.com/example/app/pull/7"
+STEP = {"missing": "a real run", "action": "run ./export.sh --real",
+        "done_when": "out.csv has 12 rows"}
+
+
+def _session(tmp_path, proof_ok=True, proof_minute=3, edit_minute=2):
+    return make_transcript(tmp_path / "t.jsonl", [
+        ("user", "Add an export button.", 0),
+        ("bash", "ls src", True, "export.py", 1),
+        ("edit", "/repo/src/export.py", edit_minute),
+        ("bash", "./export.sh --real", proof_ok,
+         "wrote out.csv (12 rows)" if proof_ok else "Traceback: boom",
+         proof_minute),
+        ("text", "Export works; I ran it for real.", 4),
+    ])
+
+
+def _run(tmp_path, reply, extra=(), transcript=None, path_prefix=None,
+         capture=None):
+    out = tmp_path / "r.json"
+    tr = transcript or _session(tmp_path)
+    r = run_ready(["--transcript", tr, "--judge-cmd",
+                   judge_cmd(tmp_path, reply, capture), "--out", out]
+                  + list(extra), tmp_path / "data", path_prefix)
+    res = json.loads(out.read_text()) if out.exists() else None
+    return r, res
+
+
+def _receipts(tmp_path):
+    d = tmp_path / "data" / "ledger" / "receipts" / "ready"
+    return sorted(d.glob("*.json")) if d.is_dir() else []
+
+
+# --- happy path -----------------------------------------------------------
+
+def test_ready_exits_0_and_writes_a_receipt(tmp_path):
+    r, res = _run(tmp_path, verdict(evidence=["E2"], leftovers=[
+        {"item": "dark mode colors", "goal_test": "pass",
+         "why": "styling, not export"}]))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert res["status"] == "ready" and res["overrides"] == []
+    assert r.stdout.splitlines() == [
+        "Merge-ready.", "Proved: ran the real export and saw the file",
+        "Leftover: dark mode colors (different problem: styling, not export)"]
+    [rec_path] = _receipts(tmp_path)
+    rec = json.loads(rec_path.read_text())
+    assert rec["status"] == "ready" and rec["kind"] == "feature"
+    assert rec["evidence"] == [{"id": "E2", "command": "./export.sh --real",
+                                "timestamp": ts(3)}]
+    assert rec["head_sha"] is None and rec["patch_id"] is None
+    assert rec_path.name == rc.receipt_key(None, str(tmp_path / "t.jsonl")) + ".json"
+    for key in ("status", "goal", "kind", "checks", "leftovers", "next_step",
+                "question", "proved_how", "facts", "overrides",
+                "judge_cmd_used", "evidence_stats"):
+        assert key in res, key
+
+
+def test_docs_change_needs_no_proof(tmp_path):
+    r, res = _run(tmp_path, verdict(kind="docs", evidence=[]))
+    assert r.returncode == 0 and res["status"] == "ready"
+
+
+def test_verdict_inside_fences_and_prose_is_parsed(tmp_path):
+    reply = ("Here is my verdict.\n```json\n%s\n```\nThanks."
+             % json.dumps(verdict(evidence=["E2"])))
+    r, res = _run(tmp_path, reply)
+    assert r.returncode == 0 and res["status"] == "ready"
+
+
+def test_last_json_object_wins():
+    a = json.dumps({"status": "ready", "checks": {"proof": {"evidence": []}}})
+    b = json.dumps({"status": "not_yet"})
+    assert rc.parse_last_json("first %s then %s" % (a, b)) == {"status": "not_yet"}
+
+
+# --- mechanical floor -----------------------------------------------------
+
+def test_floor_failing_checks_downgrade_ready(tmp_path):
+    gh = fake_gh(tmp_path, pr_json([check_run("unit"),
+                                    check_run("e2e", "FAILURE"),
+                                    check_run("lint", None, status="QUEUED")]))
+    r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR],
+                  path_prefix=gh)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert res["status"] == "not_yet"
+    assert [o["rule"] for o in res["overrides"]] == ["checks_not_green"]
+    assert "e2e (failure)" in res["next_step"]["action"]
+    assert "lint (pending)" in res["next_step"]["action"]
+    assert _receipts(tmp_path) == []
+
+
+def test_floor_green_checks_allow_ready_with_pr_receipt(tmp_path):
+    gh = fake_gh(tmp_path, pr_json([check_run("unit")]))
+    r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR],
+                  path_prefix=gh)
+    assert r.returncode == 0, r.stdout + r.stderr
+    [rec_path] = _receipts(tmp_path)
+    assert rec_path.name == "github.com_example_app_pull_7.json"
+    assert json.loads(rec_path.read_text())["head_sha"] == "abc1234def5678"
+
+
+def test_floor_empty_proof_evidence(tmp_path):
+    r, res = _run(tmp_path, verdict(kind="tool_change", evidence=[]))
+    assert r.returncode == 1
+    assert [o["rule"] for o in res["overrides"]] == ["proof_evidence_invalid"]
+    assert res["next_step"]["missing"]
+    assert _receipts(tmp_path) == []
+
+
+def test_floor_unknown_evidence_id(tmp_path):
+    r, res = _run(tmp_path, verdict(kind="bug_fix", evidence=["E99"]))
+    assert r.returncode == 1
+    assert [o["rule"] for o in res["overrides"]] == ["proof_evidence_invalid"]
+    assert "E99" in res["overrides"][0]["detail"]
+
+
+def test_floor_errored_evidence(tmp_path):
+    r, res = _run(tmp_path, verdict(evidence=["E2"]),
+                  transcript=_session(tmp_path, proof_ok=False))
+    assert r.returncode == 1
+    assert [o["rule"] for o in res["overrides"]] == ["proof_evidence_invalid"]
+
+
+def test_floor_proof_older_than_last_change(tmp_path):
+    tr = _session(tmp_path, proof_minute=2, edit_minute=3)
+    r, res = _run(tmp_path, verdict(evidence=["E2"]), transcript=tr)
+    assert r.returncode == 1
+    assert [o["rule"] for o in res["overrides"]] == ["proof_older_than_last_change"]
+    assert "2026-11-20T10:03:00Z" in res["next_step"]["missing"]
+    assert "E2" in res["next_step"]["action"]
+
+
+def test_floor_pr_commit_after_proof_makes_it_stale(tmp_path):
+    gh = fake_gh(tmp_path, pr_json([check_run("unit")], commits=[
+        {"oid": "fff0001", "committedDate": ts(9), "messageHeadline": "late"}]))
+    r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR],
+                  path_prefix=gh)
+    assert r.returncode == 1
+    assert [o["rule"] for o in res["overrides"]] == ["proof_older_than_last_change"]
+
+
+def test_floor_never_touches_not_yet_or_needs_you(tmp_path):
+    r, res = _run(tmp_path, verdict(status="needs_you", evidence=[],
+                                    question="Ship behind a flag?"))
+    assert r.returncode == 3 and res["overrides"] == []
+    assert r.stdout.splitlines() == ["Needs a person.",
+                                     "Question: Ship behind a flag?"]
+
+
+def test_not_yet_without_next_step_gets_a_generic_step(tmp_path):
+    r, res = _run(tmp_path, {"status": "not_yet"})
+    assert r.returncode == 1
+    assert res["next_step"] == rc.GENERIC_STEP
+    assert [o["rule"] for o in res["overrides"]] == ["not_yet_without_next_step"]
+
+
+def test_not_yet_text_signal(tmp_path):
+    r, _ = _run(tmp_path, verdict(status="not_yet", next_step=STEP))
+    assert r.returncode == 1
+    assert r.stdout.splitlines() == ["Not merge-ready yet.",
+                                     "Missing: a real run",
+                                     "Do: run ./export.sh --real",
+                                     "Done when: out.csv has 12 rows"]
+
+
+# --- errors are never ready -------------------------------------------------
+
+def _assert_error(r, res, tmp_path):
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert res["status"] == "error" and res["error"]
+    assert r.stdout.startswith("Ready check failed.")
+    assert _receipts(tmp_path) == []
+
+
+def test_judge_nonzero_exit_is_an_error(tmp_path):
+    out = tmp_path / "r.json"
+    r = run_ready(["--transcript", _session(tmp_path), "--out", out,
+                   "--judge-cmd", "cat >/dev/null; echo '%s'; exit 4"
+                   % json.dumps(verdict())], tmp_path / "data")
+    _assert_error(r, json.loads(out.read_text()), tmp_path)
+
+
+def test_judge_garbage_is_an_error(tmp_path):
+    r, res = _run(tmp_path, "I think it is ready! status: ready")
+    _assert_error(r, res, tmp_path)
+
+
+def test_verdict_without_valid_status_is_an_error(tmp_path):
+    r, res = _run(tmp_path, {"goal": "x", "checks": {}})
+    _assert_error(r, res, tmp_path)
+    r, res = _run(tmp_path, verdict(status="probably_ready"))
+    _assert_error(r, res, tmp_path)
+
+
+def test_missing_transcript_is_an_error(tmp_path):
+    out = tmp_path / "r.json"
+    r = run_ready(["--transcript", tmp_path / "nope.jsonl", "--out", out,
+                   "--judge-cmd", "echo should-not-run"], tmp_path / "data")
+    _assert_error(r, json.loads(out.read_text()), tmp_path)
+
+
+def test_judge_timeout_is_an_error_and_kills_the_judge(monkeypatch, tmp_path):
+    monkeypatch.setattr(rc, "JUDGE_TIMEOUT_S", 1)
+    monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(tmp_path / "data"))
+    late = tmp_path / "late.txt"
+    out = tmp_path / "r.json"
+    code = rc.main(["--transcript", str(_session(tmp_path)), "--out", str(out),
+                    "--judge-cmd", "sh -c 'sleep 2; touch %s'; echo '%s'"
+                    % (late, json.dumps(verdict()))])
+    assert code == 2
+    res = json.loads(out.read_text())
+    assert res["status"] == "error" and "timed out" in res["error"]
+    time.sleep(2.5)
+    assert not late.exists(), "judge child survived the timeout"
+    assert _receipts(tmp_path) == []
+
+
+# --- judge command and prompt ---------------------------------------------
+
+def test_judge_gets_prompt_sections_and_env_guard(tmp_path):
+    seen = tmp_path / "seen.txt"
+    env_seen = tmp_path / "env.txt"
+    reply = tmp_path / "reply.json"
+    reply.write_text(json.dumps(verdict(evidence=["E2"])))
+    cmd = "cat > '%s'; printf '%%s' \"$PROOFGATE_JUDGE\" > '%s'; cat '%s'" % (
+        seen, env_seen, reply)
+    r = run_ready(["--transcript", _session(tmp_path), "--judge-cmd", cmd],
+                  tmp_path / "data")
+    assert r.returncode == 0, r.stdout + r.stderr
+    prompt = seen.read_text()
+    assert prompt.startswith(rc.READY_PROMPT)
+    pos = [prompt.index(s) for s in (
+        "=== TASK ===", "=== PULL REQUEST ===", "=== MECHANICAL FACTS ===",
+        "=== EVIDENCE ===", "=== LAST MESSAGES FROM THE AGENT ===")]
+    assert pos == sorted(pos)
+    assert "Add an export button." in prompt
+    assert "[E2] %s BASH [ok]: ./export.sh --real" % ts(3) in prompt
+    assert "wrote out.csv (12 rows)" in prompt
+    assert "/repo/src/export.py" in prompt
+    assert "Export works; I ran it for real." in prompt
+    assert '"last_change_ts": "2026-11-20T10:02:00Z"' in prompt
+    assert env_seen.read_text() == "1"
+
+
+def test_judge_command_resolution_order(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    reply = tmp_path / "reply.json"
+    reply.write_text(json.dumps(verdict(evidence=["E2"])))
+    (data / "config.json").write_text(json.dumps(
+        {"ready_judge_cmd": "cat >/dev/null; cat '%s'" % reply}))
+    out = tmp_path / "r.json"
+    r = run_ready(["--transcript", _session(tmp_path), "--out", out], data)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert json.loads(out.read_text())["judge_cmd_used"].endswith("'%s'" % reply)
+    cli = "cat >/dev/null; echo '{\"status\": \"needs_you\", \"question\": \"q?\"}'"
+    r = run_ready(["--transcript", _session(tmp_path), "--out", out,
+                   "--judge-cmd", cli], data)
+    assert r.returncode == 3
+    assert json.loads(out.read_text())["judge_cmd_used"] == cli
+    assert rc.resolve_judge_cmd(None, {}) == rc.DEFAULT_JUDGE_CMD
+
+
+def test_default_judge_is_isolated_sonnet():
+    cmd = rc.DEFAULT_JUDGE_CMD
+    assert cmd.startswith("claude -p --model sonnet ")
+    for flag in ("--setting-sources ''", "--strict-mcp-config",
+                 "--no-session-persistence", "--disable-slash-commands",
+                 "--tools ''"):
+        assert flag in cmd
+    assert rc.JUDGE_TIMEOUT_S == 240
+
+
+def test_json_flag_prints_the_result(tmp_path):
+    r = run_ready(["--transcript", _session(tmp_path), "--json", "--judge-cmd",
+                   judge_cmd(tmp_path, verdict(status="not_yet", next_step=STEP))],
+                  tmp_path / "data")
+    assert r.returncode == 1
+    assert json.loads(r.stdout)["next_step"] == STEP
+
+
+def test_pg_ready_is_executable_and_not_wired_to_a_hook():
+    assert os.access(ROOT / "bin" / "pg-ready", os.X_OK)
+    hooks = (ROOT / "hooks" / "hooks.json").read_text()
+    assert "ready" not in hooks.lower()

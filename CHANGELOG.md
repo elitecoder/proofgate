@@ -6,6 +6,18 @@ All notable changes to proofgate are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- **`pg-ready`, a standalone ready check.** It reads a session transcript, and
+  optionally a PR and artifact directories, and asks a judge whether the work is
+  merge-ready. If it isn't, you get the one next step, or the one question only a
+  person can answer. Code collects the numbered evidence and the mechanical facts
+  (latest run of each check, merge state, last change time), and a mechanical floor
+  downgrades any `ready` verdict that has red or pending checks, no real proof, or
+  proof older than the last change. A `ready` verdict writes a receipt under
+  `ledger/receipts/ready/`. Exit codes: `0` ready, `1` not yet, `3` needs a person,
+  `2` error. No hook runs it.
+
 ## [0.3.2] - 2026-11-07
 
 ### Fixed

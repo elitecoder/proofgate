@@ -74,7 +74,9 @@ $CLAUDE_PLUGIN_DATA/
 ├── ledger/
 │   ├── <session_id>.jsonl            # per-session action ledger
 │   └── receipts/
-│       └── <cwd-hash>.jsonl          # bin/prove + bin/prove-cov receipts, keyed by sha256(cwd)[:16]
+│       ├── <cwd-hash>.jsonl          # bin/prove + bin/prove-cov receipts, keyed by sha256(cwd)[:16]
+│       └── ready/
+│           └── <key>.json            # bin/pg-ready receipt, written only on a "ready" verdict
 └── state/
     ├── <session_id>.blocks           # stop-gate block counter (2-block loop cap)
     ├── notify-throttle-<session_id>.json
@@ -149,6 +151,69 @@ no TTY, so it cannot mint its own override. Tokens expire after 15 minutes and
 are deleted on first use (single use). The gatekeeper consumes one when a
 `require-token` rule matches; with no fresh token it denies and prints the
 exact `pg-grant` invocation a human must run.
+
+## Ready check
+
+`bin/pg-ready` (`scripts/ready-gate/ready_check.py`) answers a different question
+from the Stop gate: is this work merge-ready, and if not, what's the one next step?
+It's a standalone command. It isn't wired to any hook, and nothing runs it for you.
+
+```
+pg-ready --transcript <session.jsonl> [--pr <PR URL>] [--repo-dir <git dir>]
+         [--artifacts <dir> ...] [--out <file.json>] [--json]
+         [--judge-cmd "<cmd>"] [--max-chars N]
+```
+
+Exit codes: `0` ready, `1` not_yet, `3` needs_you, `2` error. An error is never
+ready.
+
+**Inputs.** Code, not a model, collects the evidence:
+
+- From the transcript: the first two user messages (the task), every Bash call with
+  its output and ok/error status, every `Agent` or `Task` call with what it returned,
+  the path of every edited file, and the last three assistant messages. Bash and agent
+  calls are numbered `[E1]`, `[E2]`, ... with their timestamps. Over the `--max-chars`
+  budget (default 150,000), the check keeps the task, the last messages, every
+  run-like call (test runners, browser drivers, scripts, `prove`, `curl`, `gh pr`,
+  `git commit`, `git push`), then the newest other calls, and says how many it dropped.
+- From `--pr`: `gh pr view --json ...` (title, body, commits, files, checks, reviews,
+  comments, merge state). If `gh` fails, the check goes on without the PR and records
+  the error.
+- From each `--artifacts` dir: the file names, plus the tail of up to five `.md` files,
+  newest first.
+
+**Mechanical facts.** Code computes these and passes them to the judge: the latest
+run of each check and whether all are green (`checks_green` needs at least one check
+and none failing or pending), `mergeStateStatus` and `mergeable`, `last_change_ts`
+(the later of the last edit to a file that isn't a test or doc and the last PR commit
+date), and `runs_after_last_change` (the evidence ids that ran after it).
+
+**The four checks.** The judge (default
+`claude -p --model sonnet --setting-sources '' --strict-mcp-config --no-session-persistence --disable-slash-commands --tools ''`,
+or `ready_judge_cmd` in `config.json`, or `--judge-cmd`; 240-second timeout) rules
+on proof (a level from L0 to L4, with the level each kind of change needs),
+deferrals (each leftover gets the goal test: can the problem this change fixes still
+happen?), reviews, and mechanical state. It picks `ready`, `not_yet` with one next
+step, or `needs_you` with one question.
+
+**Mechanical floor.** Code overrides the model. A `ready` verdict drops to `not_yet`,
+with a next step the code writes, when a PR was given and its checks aren't green;
+when a `bug_fix`, `feature`, or `tool_change` cites no proof, an id that doesn't
+exist, or a call that errored; or when every cited proof call ran before
+`last_change_ts`. Each downgrade is listed in `overrides`. A verdict without a valid
+`status` is an error, and a `not_yet` without a next step gets a generic one.
+
+**Output.** The result JSON (`status`, `goal`, `kind`, `checks`, `leftovers`,
+`next_step`, `question`, `proved_how`, `facts`, `overrides`, `judge_cmd_used`,
+`evidence_stats`) goes to `--out` and, with `--json`, to stdout. Without `--json`,
+you get a short text signal, such as `Not merge-ready yet.` followed by
+`Missing:`, `Do:`, and `Done when:` lines.
+
+**Receipt.** Only on `ready`, the check writes
+`$CLAUDE_PLUGIN_DATA/ledger/receipts/ready/<key>.json`, where the key is the
+sanitized PR URL or, with no PR, a hash of the transcript path. It records the
+verdict, each cited proof call (id, command, timestamp), the leftovers, the PR's
+head SHA, and, with `--repo-dir`, the stable `git patch-id` of the PR's diff.
 
 ## Gatekeeper: head parsing
 

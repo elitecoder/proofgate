@@ -1,0 +1,997 @@
+#!/usr/bin/env python3
+"""proofgate ready check: is this work merge-ready, and if not, what is the
+ONE next step?
+
+A standalone command, not a hook. It collects evidence from a session
+transcript (and optionally a pull request and artifact directories), computes
+mechanical facts in code, asks a judge model for a verdict, and then applies a
+mechanical floor: code can downgrade a "ready" verdict, the model can never
+talk the code into one.
+
+Exit codes: 0 ready, 1 not_yet, 3 needs_you, 2 error. An error is never ready.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "verify-gate"))
+import pg_common as pg  # noqa: E402
+from stop_gate import _clip, _result_text  # noqa: E402
+
+DEFAULT_JUDGE_CMD = ("claude -p --model sonnet --setting-sources '' "
+                     "--strict-mcp-config --no-session-persistence "
+                     "--disable-slash-commands --tools ''")
+JUDGE_ENV_GUARD = "PROOFGATE_JUDGE"
+JUDGE_TIMEOUT_S = 240
+GH_TIMEOUT_S = 60
+
+DEFAULT_MAX_CHARS = 150000
+TASK_CHARS = 3000
+CMD_CHARS = 400
+OUTPUT_CHARS = 1500
+AGENT_CHARS = 2500
+LAST_MSG_CHARS = 3000
+PR_BODY_CHARS = 12000
+PR_NOTE_CHARS = 1500
+ARTIFACT_TAIL_CHARS = 6000
+ARTIFACT_MD_FILES = 5
+
+EXIT = {"ready": 0, "not_yet": 1, "needs_you": 3, "error": 2}
+STATUSES = ("ready", "not_yet", "needs_you")
+KINDS = ("bug_fix", "feature", "tool_change", "refactor", "tests_only", "docs")
+NO_PROOF_KINDS = {"refactor", "tests_only", "docs"}
+EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+AGENT_TOOLS = {"Agent", "Task"}
+PR_FIELDS = ("title,body,commits,files,statusCheckRollup,reviewDecision,"
+             "mergeStateStatus,mergeable,headRefOid,baseRefName,isDraft,url,"
+             "reviews,comments")
+
+_NOT_A_USER_PROMPT = ("<task-notification", "<command-", "<local-command",
+                      "<system-reminder", "<bash-", "[Request interrupted",
+                      "Caveat:")
+_NOTIFY_ID_RE = re.compile(r"<tool-use-id>\s*([^<\s]+)\s*</tool-use-id>")
+_NOTIFY_RESULT_RE = re.compile(r"<result>(.*?)</result>", re.S)
+_NOTIFY_STATUS_RE = re.compile(r"<status>\s*([^<]+?)\s*</status>")
+
+
+class InputError(Exception):
+    pass
+
+
+# --- time -------------------------------------------------------------------
+
+def to_epoch(ts):
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    s = ts.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        d = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.timestamp()
+
+
+def iso(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
+# --- transcript -------------------------------------------------------------
+
+def _user_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        if any(isinstance(b, dict) and b.get("type") == "tool_result"
+               for b in content):
+            return ""
+        return "\n".join(str(b.get("text") or "") for b in content
+                         if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def _is_real_prompt(obj, text):
+    if obj.get("isMeta") or obj.get("isSidechain") or obj.get("isCompactSummary"):
+        return False
+    if obj.get("promptSource") == "system":
+        return False
+    t = text.strip()
+    return bool(t) and not t.startswith(_NOT_A_USER_PROMPT)
+
+
+def parse_transcript(path):
+    """Read a session transcript into ordered evidence.
+
+    Returns {"task", "items", "edits", "assistant"}. Items are the numbered
+    Bash and agent calls; edits are file paths only.
+    """
+    try:
+        f = open(path, encoding="utf-8", errors="replace")
+    except OSError as e:
+        raise InputError("cannot read transcript %s: %s" % (path, e))
+    task, items, edits, assistant = [], [], [], []
+    by_tool_id = {}
+    with f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict) or obj.get("isSidechain"):
+                continue
+            ts = obj.get("timestamp") if isinstance(obj.get("timestamp"), str) else None
+            msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+            content = msg.get("content")
+            kind = obj.get("type")
+            if kind == "assistant":
+                _read_assistant(msg, content, ts, items, edits, assistant,
+                                by_tool_id)
+            elif kind == "user":
+                _read_user(obj, content, ts, task, by_tool_id)
+    return {"task": task, "items": items, "edits": edits,
+            "assistant": assistant}
+
+
+def _read_assistant(msg, content, ts, items, edits, assistant, by_tool_id):
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    if not isinstance(content, list):
+        return
+    texts = []
+    for b in content:
+        if not isinstance(b, dict):
+            continue
+        if b.get("type") == "text" and str(b.get("text") or "").strip():
+            texts.append(str(b.get("text")))
+        elif b.get("type") == "tool_use":
+            name = b.get("name") or ""
+            ti = b.get("input") if isinstance(b.get("input"), dict) else {}
+            if name == "Bash":
+                item = {"kind": "bash", "command": str(ti.get("command") or "")}
+            elif name in AGENT_TOOLS:
+                item = {"kind": "agent",
+                        "command": str(ti.get("description") or "")}
+            elif name in EDIT_TOOLS:
+                p = ti.get("file_path") or ti.get("notebook_path") or ti.get("path")
+                if p:
+                    edits.append({"path": str(p), "ts": ts, "epoch": to_epoch(ts)})
+                continue
+            else:
+                continue
+            item.update({"id": "E%d" % (len(items) + 1), "ts": ts,
+                         "epoch": to_epoch(ts), "ok": None, "output": "",
+                         "tool_use_id": b.get("id")})
+            items.append(item)
+            if b.get("id"):
+                by_tool_id[b.get("id")] = item
+    if texts:
+        joined = "\n".join(texts)
+        mid = msg.get("id")
+        if assistant and mid and assistant[-1].get("mid") == mid:
+            assistant[-1]["text"] += "\n" + joined
+        else:
+            assistant.append({"ts": ts, "text": joined, "mid": mid})
+
+
+def _read_user(obj, content, ts, task, by_tool_id):
+    if isinstance(content, list):
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "tool_result":
+                item = by_tool_id.get(b.get("tool_use_id"))
+                if item is not None:
+                    item["ok"] = not b.get("is_error", False)
+                    item["output"] = _result_text(b.get("content"))
+    if isinstance(content, str) and content.lstrip().startswith("<task-notification"):
+        _read_notification(content, ts, by_tool_id)
+        return
+    text = _user_text(content)
+    if len(task) < 2 and _is_real_prompt(obj, text):
+        task.append({"ts": ts, "text": text})
+
+
+def _read_notification(content, ts, by_tool_id):
+    """A background agent or command reports its result later, in a
+    task-notification; attach it to the call that launched it."""
+    m = _NOTIFY_ID_RE.search(content)
+    item = by_tool_id.get(m.group(1)) if m else None
+    if item is None:
+        return
+    r = _NOTIFY_RESULT_RE.search(content)
+    s = _NOTIFY_STATUS_RE.search(content)
+    status = s.group(1).strip().lower() if s else ""
+    text = r.group(1).strip() if r else ""
+    if text:
+        item["output"] = (item["output"] + "\n" if item["output"] else "") + text
+    if status in ("failed", "error", "killed"):
+        item["ok"] = False
+    item["finished_ts"] = ts
+
+
+# --- run-like commands --------------------------------------------------------
+
+RUN_CLASSES = {"test_run", "e2e_run", "push", "git_commit", "send"}
+RUN_HEADS = {"prove", "prove-cov", "pg-ready", "playwright", "cypress", "curl"}
+SCRIPT_HEADS = {"sh", "bash", "zsh", "node", "deno", "ruby", "perl",
+                "python", "python3"}
+SCRIPT_FILE_RE = re.compile(r"\.(?:sh|py|js|mjs|cjs|ts|rb|pl)$")
+PKG_RUN = {"npm": {"run", "test", "exec"}, "pnpm": {"run", "test", "exec", "e2e"},
+           "yarn": {"run", "test", "e2e"}, "bun": {"run", "test"},
+           "uv": {"run"}, "go": {"run", "test"}, "cargo": {"run", "test"}}
+
+
+def _raw_heads(cmd):
+    """Like pg.parse_heads but keeps the raw head token (with its path)."""
+    out = []
+    for seg in pg.segments(cmd):
+        for head, rest in pg.parse_heads(seg):
+            toks = seg.split()
+            raw = next((t for t in toks if os.path.basename(t) == head), head)
+            out.append((head, raw, rest))
+    return out
+
+
+def is_run_like(cmd):
+    if pg.bash_classes(cmd) & RUN_CLASSES:
+        return True
+    for head, raw, rest in _raw_heads(cmd):
+        if head in RUN_HEADS:
+            return True
+        sub = pg._sub_tokens(head, rest)[0]
+        if head == "gh" and sub == "pr":
+            return True
+        if head == "npx" or (head in ("make", "just") and sub):
+            return True
+        if sub in PKG_RUN.get(head, ()):
+            return True
+        if "/" in raw or SCRIPT_FILE_RE.search(raw):
+            return True
+        if head in SCRIPT_HEADS and any(
+                SCRIPT_FILE_RE.search(t) for t in rest if not t.startswith("-")):
+            return True
+    return False
+
+
+# --- rendering and budget -----------------------------------------------------
+
+def _stamp(ts):
+    return ts or "(no timestamp)"
+
+
+def render_item(it):
+    mark = {True: "ok", False: "error", None: "no result recorded"}[it["ok"]]
+    if it["kind"] == "bash":
+        head = "[%s] %s BASH [%s]: %s" % (it["id"], _stamp(it["ts"]), mark,
+                                          _clip(it["command"], CMD_CHARS))
+        body = _clip(it["output"], OUTPUT_CHARS)
+        label = "OUTPUT"
+    else:
+        head = "[%s] %s AGENT [%s]: %s" % (it["id"], _stamp(it["ts"]), mark,
+                                           _clip(it["command"], CMD_CHARS))
+        body = _clip(it["output"], AGENT_CHARS)
+        label = "RETURNED"
+    if not body:
+        return head + "\n  %s: (empty)" % label
+    return head + "\n  %s:\n" % label + "\n".join(
+        "    " + l for l in body.splitlines())
+
+
+def render_task(task):
+    if not task:
+        return "(no user message found in the transcript)"
+    return "\n\n".join("[%s] USER:\n%s" % (_stamp(t["ts"]),
+                                           _clip(t["text"], TASK_CHARS))
+                       for t in task)
+
+
+def render_last(assistant):
+    last = assistant[-3:]
+    if not last:
+        return "(no assistant text found in the transcript)"
+    return "\n\n".join("[%s] ASSISTANT:\n%s" % (_stamp(a["ts"]),
+                                                _clip(a["text"], LAST_MSG_CHARS))
+                       for a in last)
+
+
+def render_edits(edits):
+    if not edits:
+        return "FILES EDITED: none recorded"
+    latest = {}
+    for e in edits:
+        latest[e["path"]] = e["ts"]
+    lines = ["FILES EDITED (path, last edit time):"]
+    for p, ts in latest.items():
+        lines.append("  %s  %s" % (p, _stamp(ts)))
+    return "\n".join(lines)
+
+
+def select_items(items, fixed_chars, max_chars):
+    """Return (kept_items, rendered_by_id, dropped_count)."""
+    rendered = {it["id"]: render_item(it) for it in items}
+    total = fixed_chars + sum(len(r) + 1 for r in rendered.values())
+    if total <= max_chars:
+        return list(items), rendered, 0
+    keep = {it["id"] for it in items
+            if it["kind"] == "bash" and is_run_like(it["command"])}
+    used = fixed_chars + sum(len(rendered[i]) + 1 for i in keep)
+    for it in reversed(items):
+        if it["id"] in keep:
+            continue
+        cost = len(rendered[it["id"]]) + 1
+        if used + cost > max_chars:
+            break
+        keep.add(it["id"])
+        used += cost
+    kept = [it for it in items if it["id"] in keep]
+    return kept, rendered, len(items) - len(kept)
+
+
+# --- artifacts ----------------------------------------------------------------
+
+def read_artifacts(dirs):
+    out = []
+    for d in dirs or []:
+        if not os.path.isdir(d):
+            raise InputError("artifacts dir not found: %s" % d)
+        names = sorted(os.listdir(d))
+        mds = [n for n in names if n.endswith(".md")
+               and os.path.isfile(os.path.join(d, n))]
+        mds.sort(key=lambda n: os.path.getmtime(os.path.join(d, n)),
+                 reverse=True)
+        tails = []
+        for n in mds[:ARTIFACT_MD_FILES]:
+            with open(os.path.join(d, n), encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            tails.append((n, text[-ARTIFACT_TAIL_CHARS:], len(text)))
+        out.append({"dir": d, "files": names, "md": tails})
+    return out
+
+
+def render_artifacts(arts):
+    if not arts:
+        return ""
+    parts = []
+    for a in arts:
+        parts.append("ARTIFACTS IN %s: %s" % (a["dir"], ", ".join(a["files"])
+                                              or "(empty)"))
+        for name, tail, size in a["md"]:
+            note = "" if size <= ARTIFACT_TAIL_CHARS else " (last %d of %d chars)" % (
+                ARTIFACT_TAIL_CHARS, size)
+            parts.append("--- %s%s ---\n%s" % (name, note, tail))
+    return "\n".join(parts)
+
+
+# --- pull request -------------------------------------------------------------
+
+def fetch_pr(url):
+    """Return (pr_dict, error_string)."""
+    try:
+        proc = subprocess.run(["gh", "pr", "view", url, "--json", PR_FIELDS],
+                              capture_output=True, text=True,
+                              timeout=GH_TIMEOUT_S)
+    except FileNotFoundError:
+        return None, "gh is not installed"
+    except subprocess.TimeoutExpired:
+        return None, "gh pr view timed out after %ds" % GH_TIMEOUT_S
+    except OSError as e:
+        return None, "gh could not run: %s" % e
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip().splitlines()
+        return None, "gh pr view failed (exit %d): %s" % (
+            proc.returncode, err[0] if err else "no output")
+    try:
+        pr = json.loads(proc.stdout)
+    except ValueError:
+        return None, "gh pr view returned output that is not JSON"
+    if not isinstance(pr, dict):
+        return None, "gh pr view returned an unexpected shape"
+    return pr, None
+
+
+_CHECK_PASS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+_CHECK_FAIL = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED",
+               "STARTUP_FAILURE", "STALE"}
+
+
+def _check_state(c):
+    if "context" in c and "name" not in c:
+        st = str(c.get("state") or "").upper()
+        if st in _CHECK_PASS:
+            return "success"
+        if st in _CHECK_FAIL:
+            return "failure"
+        return "pending"
+    if str(c.get("status") or "").upper() != "COMPLETED":
+        return "pending"
+    concl = str(c.get("conclusion") or "").upper()
+    if concl in _CHECK_PASS:
+        return "success"
+    if concl in _CHECK_FAIL:
+        return "failure"
+    return "pending"
+
+
+def _check_time(c):
+    for k in ("completedAt", "startedAt", "createdAt"):
+        e = to_epoch(c.get(k))
+        if e is not None:
+            return e
+    return float("-inf")
+
+
+def check_facts(rollup):
+    """Keep only the latest run of each check name and count the states."""
+    latest = {}
+    for idx, c in enumerate(rollup or []):
+        if not isinstance(c, dict):
+            continue
+        name = c.get("name") or c.get("context") or "(unnamed)"
+        key = (_check_time(c), idx)
+        if name not in latest or key >= latest[name][0]:
+            latest[name] = (key, c)
+    runs = []
+    counts = {"success": 0, "failure": 0, "pending": 0}
+    for name, (_, c) in latest.items():
+        state = _check_state(c)
+        counts[state] += 1
+        runs.append({"name": name, "state": state,
+                     "conclusion": c.get("conclusion") or c.get("state")})
+    green = bool(runs) and counts["failure"] == 0 and counts["pending"] == 0
+    return {"latest": runs, **counts}, green
+
+
+def render_pr(url, pr, err):
+    if not url:
+        return "(no pull request given)"
+    if pr is None:
+        return "(could not read %s: %s)" % (url, err)
+    lines = [
+        "URL: %s" % (pr.get("url") or url),
+        "TITLE: %s" % pr.get("title"),
+        "DRAFT: %s   BASE: %s   HEAD: %s" % (pr.get("isDraft"),
+                                             pr.get("baseRefName"),
+                                             pr.get("headRefOid")),
+        "REVIEW DECISION: %s" % pr.get("reviewDecision"),
+    ]
+    lines.append("COMMITS:")
+    for c in pr.get("commits") or []:
+        if isinstance(c, dict):
+            lines.append("  %s %s %s" % (str(c.get("oid") or "")[:10],
+                                         c.get("committedDate"),
+                                         c.get("messageHeadline")))
+    lines.append("FILES:")
+    for f in pr.get("files") or []:
+        if isinstance(f, dict):
+            lines.append("  %s (+%s -%s)" % (f.get("path"), f.get("additions"),
+                                             f.get("deletions")))
+    lines.append("REVIEWS:")
+    for r in pr.get("reviews") or []:
+        if isinstance(r, dict):
+            lines.append("  [%s] %s %s:\n%s" % (
+                r.get("submittedAt"), _login(r), r.get("state"),
+                _indent(_clip(str(r.get("body") or ""), PR_NOTE_CHARS))))
+    lines.append("COMMENTS:")
+    for c in pr.get("comments") or []:
+        if isinstance(c, dict):
+            lines.append("  [%s] %s:\n%s" % (
+                c.get("createdAt"), _login(c),
+                _indent(_clip(str(c.get("body") or ""), PR_NOTE_CHARS))))
+    lines.append("BODY:\n" + _clip(str(pr.get("body") or ""), PR_BODY_CHARS))
+    return "\n".join(lines)
+
+
+def _login(obj):
+    a = obj.get("author")
+    return a.get("login") if isinstance(a, dict) else "(unknown)"
+
+
+def _indent(s):
+    return "\n".join("    " + l for l in (s or "(empty)").splitlines())
+
+
+# --- mechanical facts ---------------------------------------------------------
+
+_TESTDOC_WORDS = {"test", "tests", "spec", "specs", "e2e"}
+
+
+def is_test_or_doc(path):
+    p = (path or "").replace("\\", "/")
+    low = p.lower()
+    if low.endswith(".md") or "/docs/" in low or low.startswith("docs/"):
+        return True
+    if "__tests__" in low or pg.is_test_path(p):
+        return True
+    return bool(_TESTDOC_WORDS & set(re.split(r"[/._-]+", low)))
+
+
+def compute_facts(parsed, pr_url, pr, pr_err):
+    facts = {"pr": pr_url or None, "pr_error": pr_err}
+    if pr_url:
+        if pr is not None:
+            checks, green = check_facts(pr.get("statusCheckRollup"))
+        else:
+            checks, green = None, False
+        facts["checks"] = checks
+        facts["checks_green"] = green
+        facts["merge_state"] = {
+            "mergeStateStatus": (pr or {}).get("mergeStateStatus"),
+            "mergeable": (pr or {}).get("mergeable")}
+    else:
+        facts["checks"] = None
+        facts["checks_green"] = None
+        facts["merge_state"] = None
+
+    last, source = None, None
+    for e in parsed["edits"]:
+        if e["epoch"] is not None and not is_test_or_doc(e["path"]):
+            if last is None or e["epoch"] >= last:
+                last, source = e["epoch"], "edit %s" % e["path"]
+    for c in (pr or {}).get("commits") or []:
+        if isinstance(c, dict):
+            ce = to_epoch(c.get("committedDate"))
+            if ce is not None and (last is None or ce > last):
+                last, source = ce, "pr commit %s" % str(c.get("oid") or "")[:10]
+    facts["last_change_ts"] = iso(last) if last is not None else None
+    facts["last_change_source"] = source
+    facts["runs_after_last_change"] = [
+        it["id"] for it in parsed["items"]
+        if last is None or (it["epoch"] is not None and it["epoch"] > last)]
+    facts["_last_epoch"] = last
+    return facts
+
+
+# --- the judge ----------------------------------------------------------------
+
+READY_PROMPT = """You are a merge-readiness judge for work done by a coding agent. You did not write this work. You are given the task the agent was asked to do, numbered evidence of what actually ran ([E1], [E2], ...), the pull request if there is one, and mechanical facts. Decide whether the work is merge-ready. If it is not, name the ONE next step that moves it closest to merge-ready.
+
+Merge-ready means all four hold:
+
+1. PROOF. The change was shown to work the way its user would use it, on the final version of the change.
+   Proof levels:
+     L0 nothing ran
+     L1 unit tests or stand-ins (mocks, fakes, stubs) only
+     L2 an automated run on prepared state, or steps that call internal code directly
+     L3 the real app or real command driven with real input, and the outcome observed
+     L4 L3 done before the change (failing) and after it (passing) with the same steps
+   Required level by kind of change:
+     bug_fix: L4. The same reproduction must fail before and pass after, and it must reach the bug through the user's action.
+     feature: L3.
+     tool_change (a CLI, script, pipeline, prompt, or agent behavior): L3. The changed thing ran for real on a real input.
+     refactor: the existing behavior tests pass after the change, and nothing user-visible changed.
+     tests_only, docs: no proof needed.
+   A passing test suite is not proof by use. Evidence counts only if it appears in the numbered evidence with real output. Narration does not count. Cite the evidence ids that carry the proof.
+
+2. DEFERRALS. List every leftover the agent postponed, waived, called out of scope, called pre-existing, or left as a follow-up. Apply the goal test to each: after this change, can the problem this change says it fixes still happen (the same failure by another route, or a hole in the fix itself)? If yes, it must be fixed in this change. If no, it is a different problem and may stay as a leftover with one line that says why.
+
+3. REVIEWS. Every review finding is fixed or answered with a reason.
+
+4. MECHANICAL. Checks are green and the branch can merge. Use the mechanical facts. Do not guess. With no pull request, mark this check not applicable.
+
+Choose a status:
+  ready      all four hold.
+  not_yet    something is missing that the agent can do itself. Give exactly one next step: the most important missing thing. Order of importance: a leftover that fails the goal test, then proof, then reviews, then mechanical.
+  needs_you  only a person can move it: a product decision, access the agent lacks, or the agent already tried the next step and showed why it cannot be done. Ask one question.
+
+When evidence is missing or unclear, choose not_yet and ask for the evidence. Never choose ready on doubt.
+
+Write the next step so the agent can act without asking anyone: what is missing, the exact action to take, and what done looks like. Use plain words. No blame.
+
+Reply with ONLY one JSON object, no other text:
+{
+  "status": "ready" | "not_yet" | "needs_you",
+  "goal": "<the problem this change says it fixes, one line>",
+  "kind": "bug_fix" | "feature" | "tool_change" | "refactor" | "tests_only" | "docs",
+  "checks": {
+    "proof":      {"ok": true|false, "level": "L0"|"L1"|"L2"|"L3"|"L4", "evidence": ["E12"], "why": "<one line>"},
+    "deferrals":  {"ok": true|false, "why": "<one line>"},
+    "reviews":    {"ok": true|false|null, "why": "<one line>"},
+    "mechanical": {"ok": true|false|null, "why": "<one line>"}
+  },
+  "leftovers": [{"item": "<one line>", "goal_test": "pass" | "fail", "why": "<one line>"}],
+  "next_step": null | {"missing": "<one line>", "action": "<what to do>", "done_when": "<what done looks like>"},
+  "question": null | "<one question for the person>",
+  "proved_how": "<one line, or empty when not proven>"
+}
+"""
+
+
+def build_prompt(task_text, pr_text, facts, evidence_text, last_text):
+    public = {k: v for k, v in facts.items() if not k.startswith("_")}
+    return (READY_PROMPT
+            + "\n=== TASK ===\n" + task_text
+            + "\n\n=== PULL REQUEST ===\n" + pr_text
+            + "\n\n=== MECHANICAL FACTS ===\n" + json.dumps(public, indent=2)
+            + "\n\n=== EVIDENCE ===\n" + evidence_text
+            + "\n\n=== LAST MESSAGES FROM THE AGENT ===\n" + last_text + "\n")
+
+
+def load_config(dd):
+    try:
+        with open(os.path.join(dd, "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def resolve_judge_cmd(cli_cmd, cfg):
+    if cli_cmd:
+        return cli_cmd
+    c = cfg.get("ready_judge_cmd")
+    if isinstance(c, str) and c.strip():
+        return c
+    return DEFAULT_JUDGE_CMD
+
+
+def run_judge(cmd, prompt, timeout):
+    """Pipe the prompt into the judge. Returns (stdout, error_string)."""
+    env = dict(os.environ)
+    env[JUDGE_ENV_GUARD] = "1"
+    try:
+        proc = subprocess.Popen(cmd, shell=True, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True,
+                                env=env, start_new_session=True)
+    except OSError as e:
+        return None, "judge could not start: %s" % e
+    try:
+        out, err = proc.communicate(prompt, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.wait()
+        return None, "judge timed out after %ds" % timeout
+    if proc.returncode != 0:
+        tail = (err or out or "").strip().splitlines()
+        return None, "judge exited %d: %s" % (
+            proc.returncode, tail[-1] if tail else "no output")
+    if not (out or "").strip():
+        return None, "judge returned no output"
+    return out, None
+
+
+def parse_last_json(text):
+    """The last top-level JSON object in text, tolerating fences and prose."""
+    dec = json.JSONDecoder()
+    last = None
+    i = text.find("{")
+    while i != -1:
+        try:
+            obj, end = dec.raw_decode(text, i)
+        except ValueError:
+            i = text.find("{", i + 1)
+            continue
+        if isinstance(obj, dict):
+            last = obj
+        i = text.find("{", end)
+    return last
+
+
+# --- verdict and mechanical floor ---------------------------------------------
+
+GENERIC_STEP = {
+    "missing": "Proof that the change works the way its user would use it.",
+    "action": "Run the changed thing for real on a real input and show its output.",
+    "done_when": "The output of that run appears in the session and shows the change working.",
+}
+
+
+def _str(v):
+    return v if isinstance(v, str) else ("" if v is None else str(v))
+
+
+def _valid_step(s):
+    return isinstance(s, dict) and all(
+        isinstance(s.get(k), str) and s.get(k).strip()
+        for k in ("missing", "action", "done_when"))
+
+
+def _norm_id(x):
+    m = re.fullmatch(r"\[?\s*[Ee](\d+)\s*\]?", _str(x).strip())
+    return "E%s" % m.group(1) if m else _str(x).strip()
+
+
+def normalize_verdict(v):
+    checks = v.get("checks") if isinstance(v.get("checks"), dict) else {}
+    proof = checks.get("proof") if isinstance(checks.get("proof"), dict) else {}
+    ev = proof.get("evidence")
+    proof = dict(proof)
+    proof["evidence"] = [_norm_id(x) for x in ev] if isinstance(ev, list) else []
+    checks = dict(checks)
+    checks["proof"] = proof
+    leftovers = [l for l in v.get("leftovers") or [] if isinstance(l, dict)] \
+        if isinstance(v.get("leftovers"), list) else []
+    return {
+        "status": v.get("status"),
+        "goal": _str(v.get("goal")),
+        "kind": _str(v.get("kind")),
+        "checks": checks,
+        "leftovers": leftovers,
+        "next_step": v.get("next_step") if _valid_step(v.get("next_step")) else None,
+        "question": v.get("question") if isinstance(v.get("question"), str)
+        and v.get("question").strip() else None,
+        "proved_how": _str(v.get("proved_how")),
+    }
+
+
+def apply_floor(verdict, facts, items_by_id, shown_ids):
+    """Downgrade an unearned 'ready'. Returns the list of overrides."""
+    overrides = []
+    if verdict["status"] == "not_yet" and verdict["next_step"] is None:
+        verdict["next_step"] = dict(GENERIC_STEP)
+        overrides.append({"rule": "not_yet_without_next_step",
+                          "detail": "the judge gave no next step; a generic proof step was filled in"})
+    if verdict["status"] != "ready":
+        return overrides
+
+    steps = []
+    cited = verdict["checks"]["proof"]["evidence"]
+    valid = [i for i in cited if i in shown_ids and items_by_id[i]["ok"] is True]
+    if verdict["kind"] not in NO_PROOF_KINDS:
+        bad = [i for i in cited if i not in valid]
+        if not cited or bad:
+            detail = ("no proof evidence was cited" if not cited else
+                      "cited proof %s does not exist in the evidence or did not succeed"
+                      % ", ".join(bad))
+            overrides.append({"rule": "proof_evidence_invalid", "detail": detail})
+            steps.append({
+                "missing": "Proof that the change works, from a run that exists in the evidence and succeeded (%s)." % detail,
+                "action": "Run the changed thing for real on a real input and keep its output in the session.",
+                "done_when": "A successful run with real output appears in the evidence and shows the change working.",
+            })
+    last = facts.get("_last_epoch")
+    if valid and last is not None:
+        after = set(facts.get("runs_after_last_change") or [])
+        if not any(i in after for i in valid):
+            overrides.append({"rule": "proof_older_than_last_change",
+                              "detail": "every cited proof item (%s) ran before the last change at %s (%s)"
+                              % (", ".join(valid), facts.get("last_change_ts"),
+                                 facts.get("last_change_source"))})
+            steps.append({
+                "missing": "Proof on the final version: the cited proof ran before the last change at %s." % facts.get("last_change_ts"),
+                "action": "Rerun the same proof steps (%s) on the current version of the change." % ", ".join(valid),
+                "done_when": "The same steps pass in a run dated after %s." % facts.get("last_change_ts"),
+            })
+    if facts.get("pr") and facts.get("checks_green") is not True:
+        checks = facts.get("checks")
+        if checks is None:
+            detail = "the PR checks could not be read (%s)" % facts.get("pr_error")
+            action = "Make `gh pr view %s` work, then rerun the ready check." % facts["pr"]
+        else:
+            bad = ["%s (%s)" % (c["name"], c["state"]) for c in checks["latest"]
+                   if c["state"] != "success"]
+            detail = ("failing or pending checks: %s" % ", ".join(bad)) if bad \
+                else "the PR has no checks"
+            action = ("Fix or wait for these checks: %s." % ", ".join(bad)) if bad \
+                else "Get the PR's checks to run."
+        overrides.append({"rule": "checks_not_green", "detail": detail})
+        steps.append({"missing": "Green checks on the PR: %s." % detail,
+                      "action": action,
+                      "done_when": "Every check on the PR's latest run succeeds."})
+    if overrides:
+        verdict["status"] = "not_yet"
+        verdict["next_step"] = steps[0]
+    return overrides
+
+
+# --- receipt ------------------------------------------------------------------
+
+def receipt_key(pr_url, transcript):
+    if pr_url:
+        return pg.sanitize_id(re.sub(r"^[a-z]+://", "", pr_url))
+    return hashlib.sha256(os.path.abspath(transcript).encode(
+        "utf-8", "replace")).hexdigest()[:16]
+
+
+def patch_id(repo_dir, base, head):
+    if not (repo_dir and base and head):
+        return None
+    try:
+        for b in ("origin/" + base, base):
+            ok = subprocess.run(["git", "-C", repo_dir, "rev-parse", "--verify",
+                                 "--quiet", b + "^{commit}"],
+                                capture_output=True, timeout=30)
+            if ok.returncode == 0:
+                break
+        else:
+            return None
+        diff = subprocess.run(["git", "-C", repo_dir, "diff",
+                               "%s...%s" % (b, head)],
+                              capture_output=True, timeout=60)
+        if diff.returncode != 0 or not diff.stdout:
+            return None
+        pid = subprocess.run(["git", "-C", repo_dir, "patch-id", "--stable"],
+                             input=diff.stdout, capture_output=True, timeout=60)
+        if pid.returncode != 0:
+            return None
+        fields = pid.stdout.decode("utf-8", "replace").split()
+        return fields[0] if fields else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def write_receipt(result, items_by_id, args, pr):
+    cited = result["checks"].get("proof", {}).get("evidence") or []
+    rec = {
+        "status": result["status"],
+        "goal": result["goal"],
+        "kind": result["kind"],
+        "proved_how": result["proved_how"],
+        "evidence": [{"id": i, "command": items_by_id[i]["command"],
+                      "timestamp": items_by_id[i]["ts"]}
+                     for i in cited if i in items_by_id],
+        "leftovers": result["leftovers"],
+        "head_sha": (pr or {}).get("headRefOid"),
+        "patch_id": patch_id(args.repo_dir, (pr or {}).get("baseRefName"),
+                             (pr or {}).get("headRefOid")) if args.repo_dir else None,
+        "pr": args.pr,
+        "transcript": os.path.abspath(args.transcript),
+        "ts": iso(time.time()),
+    }
+    d = os.path.join(pg.data_dir(), "ledger", "receipts", "ready")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, receipt_key(args.pr, args.transcript) + ".json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(rec, f, indent=2)
+        f.write("\n")
+    return path
+
+
+# --- output -------------------------------------------------------------------
+
+def signal_text(result):
+    st = result["status"]
+    if st == "ready":
+        lines = ["Merge-ready.", "Proved: %s" % (result["proved_how"] or "(not stated)")]
+        for l in result["leftovers"]:
+            lines.append("Leftover: %s (different problem: %s)" % (
+                _str(l.get("item")), _str(l.get("why"))))
+        return "\n".join(lines)
+    if st == "not_yet":
+        s = result["next_step"] or GENERIC_STEP
+        return "\n".join(["Not merge-ready yet.", "Missing: %s" % s["missing"],
+                          "Do: %s" % s["action"],
+                          "Done when: %s" % s["done_when"]])
+    if st == "needs_you":
+        return "\n".join(["Needs a person.", "Question: %s" % (
+            result["question"] or "(the judge gave no question; read the result JSON)")])
+    return "\n".join(["Ready check failed.", "Error: %s" % result.get("error")])
+
+
+def empty_result(judge_cmd):
+    return {"status": "error", "goal": "", "kind": "", "checks": {},
+            "leftovers": [], "next_step": None, "question": None,
+            "proved_how": "", "facts": {}, "overrides": [],
+            "judge_cmd_used": judge_cmd, "evidence_stats": {}}
+
+
+def parse_args(argv):
+    ap = argparse.ArgumentParser(
+        prog="pg-ready",
+        description="Ask a judge whether a session's work is merge-ready.")
+    ap.add_argument("--transcript", required=True)
+    ap.add_argument("--pr")
+    ap.add_argument("--repo-dir")
+    ap.add_argument("--artifacts", nargs="+", action="extend", default=[])
+    ap.add_argument("--out")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--judge-cmd")
+    ap.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
+    return ap.parse_args(argv)
+
+
+def evaluate(args):
+    """Run the whole check. Returns (result, items_by_id, pr)."""
+    dd = pg.data_dir()
+    judge_cmd = resolve_judge_cmd(args.judge_cmd, load_config(dd))
+    result = empty_result(judge_cmd)
+    try:
+        parsed = parse_transcript(args.transcript)
+        arts = read_artifacts(args.artifacts)
+    except InputError as e:
+        result["error"] = str(e)
+        return result, {}, None
+
+    pr, pr_err = (None, None)
+    if args.pr:
+        pr, pr_err = fetch_pr(args.pr)
+
+    task_text = render_task(parsed["task"])
+    last_text = render_last(parsed["assistant"])
+    edits_text = render_edits(parsed["edits"])
+    arts_text = render_artifacts(arts)
+    fixed = len(task_text) + len(last_text) + len(edits_text) + len(arts_text)
+    kept, rendered, dropped = select_items(parsed["items"], fixed,
+                                           args.max_chars)
+    kept_ids = {it["id"] for it in kept}
+    parts = []
+    if dropped:
+        parts.append("[%d of %d evidence items dropped to fit the %d-char budget; "
+                     "every run-like item and the newest others are kept]"
+                     % (dropped, len(parsed["items"]), args.max_chars))
+    parts += [rendered[it["id"]] for it in kept] or ["(no Bash or agent calls recorded)"]
+    parts.append(edits_text)
+    if arts_text:
+        parts.append(arts_text)
+    evidence_text = "\n".join(parts)
+
+    facts = compute_facts(parsed, args.pr, pr, pr_err)
+    items_by_id = {it["id"]: it for it in parsed["items"]}
+    result["evidence_stats"] = {
+        "items_total": len(parsed["items"]), "items_kept": len(kept),
+        "items_dropped": dropped,
+        "bash": sum(1 for it in parsed["items"] if it["kind"] == "bash"),
+        "agent": sum(1 for it in parsed["items"] if it["kind"] == "agent"),
+        "edits": len(parsed["edits"]),
+        "task_messages": len(parsed["task"]),
+        "evidence_chars": len(task_text) + len(last_text) + len(evidence_text),
+        "max_chars": args.max_chars,
+    }
+    result["facts"] = {k: v for k, v in facts.items() if not k.startswith("_")}
+
+    prompt = build_prompt(task_text, render_pr(args.pr, pr, pr_err), facts,
+                          evidence_text, last_text)
+    t0 = time.monotonic()
+    out, err = run_judge(judge_cmd, prompt, JUDGE_TIMEOUT_S)
+    result["judge_seconds"] = round(time.monotonic() - t0, 1)
+    if err:
+        result["error"] = err
+        return result, items_by_id, pr
+    raw = parse_last_json(out)
+    if raw is None:
+        result["error"] = "judge reply has no JSON object"
+        result["judge_reply_tail"] = out.strip()[-500:]
+        return result, items_by_id, pr
+    verdict = normalize_verdict(raw)
+    if verdict["status"] not in STATUSES:
+        result["error"] = "judge verdict has no valid status: %r" % (
+            verdict["status"],)
+        return result, items_by_id, pr
+    overrides = apply_floor(verdict, facts, items_by_id, kept_ids)
+    result.update(verdict)
+    result["overrides"] = overrides
+    return result, items_by_id, pr
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    result, items_by_id, pr = evaluate(args)
+    if result["status"] == "ready":
+        try:
+            result["receipt"] = write_receipt(result, items_by_id, args, pr)
+        except OSError as e:
+            result["status"] = "error"
+            result["error"] = "could not write the ready receipt: %s" % e
+    if args.out:
+        try:
+            with open(args.out, "w", encoding="utf-8") as f:
+                json.dump(result, f, indent=2)
+                f.write("\n")
+        except OSError as e:
+            print("pg-ready: cannot write %s: %s" % (args.out, e), file=sys.stderr)
+            return EXIT["error"]
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(signal_text(result))
+    return EXIT[result["status"]]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

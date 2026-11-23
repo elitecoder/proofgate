@@ -1,0 +1,7 @@
+#!/bin/sh
+# proofgate pg-ready: ask a judge whether a session's work is merge-ready,
+# and if not, for the one next step. Standalone; not wired to any hook.
+# Exit codes: 0 ready, 1 not_yet, 3 needs_you, 2 error.
+command -v python3 >/dev/null 2>&1 || { echo "pg-ready: python3 not found" >&2; exit 2; }
+dir=$(dirname -- "$0") || exit 2
+exec python3 "$dir/../scripts/ready-gate/ready_check.py" "$@"
