@@ -46,9 +46,12 @@ ARTIFACT_MD_FILES = 5
 
 EXIT = {"ready": 0, "not_yet": 1, "needs_you": 3, "error": 2}
 STATUSES = ("ready", "not_yet", "needs_you")
-KINDS = ("bug_fix", "feature", "tool_change", "refactor", "tests_only", "docs")
-NO_PROOF_KINDS = {"refactor", "tests_only", "docs"}
-SKIP_PROOF_KINDS = {"tests_only", "docs"}
+KINDS = ("bug_fix", "feature", "tool_change", "refactor", "tests_only", "docs",
+         "analysis")
+NO_PROOF_KINDS = {"refactor", "tests_only", "docs", "analysis"}
+SKIP_PROOF_KINDS = {"tests_only", "docs", "analysis"}
+RULES_FILE_CHARS = 12000
+RULES_TOTAL_CHARS = 30000
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 AGENT_TOOLS = {"Agent", "Task"}
 PR_FIELDS = ("title,body,commits,files,statusCheckRollup,reviewDecision,"
@@ -386,6 +389,23 @@ def read_artifacts(dirs):
     return out
 
 
+def read_rules(paths):
+    """Return the rules section text ("" with no files)."""
+    parts = []
+    for path in paths or []:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError as e:
+            raise InputError("cannot read rules file %s: %s" % (path, e))
+        parts.append("--- %s ---\n%s" % (path, _clip(text, RULES_FILE_CHARS)))
+    section = "\n\n".join(parts)
+    if len(section) > RULES_TOTAL_CHARS:
+        section = section[:RULES_TOTAL_CHARS] + (
+            "\n…[rules clipped to %d chars]…" % RULES_TOTAL_CHARS)
+    return section
+
+
 def render_artifacts(arts):
     if not arts:
         return ""
@@ -548,6 +568,19 @@ def is_test_or_doc(path):
     return bool(_TESTDOC_WORDS & set(re.split(r"[/._-]+", low)))
 
 
+_NON_PRODUCTION_DIRS = {"generated-docs", "reports", "report", "notes",
+                        "scratch", "scratchpad"}
+_TEMP_ROOTS = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/")
+
+
+def is_production(path):
+    """A changed file that ships: not a test, doc, report, note, or scratch file."""
+    p = (path or "").replace("\\", "/")
+    if not p or is_test_or_doc(p) or p.startswith(_TEMP_ROOTS):
+        return False
+    return not (_NON_PRODUCTION_DIRS & set(p.split("/")[:-1]))
+
+
 def compute_facts(parsed, pr_url, pr, pr_err):
     facts = {"pr": pr_url or None, "pr_error": pr_err}
     if pr_url:
@@ -583,13 +616,13 @@ def compute_facts(parsed, pr_url, pr, pr_err):
     else:
         changed = [e["path"] for e in parsed["edits"]]
         facts["production_source"] = "session edits"
-    prod = list(dict.fromkeys(p for p in changed if p and not is_test_or_doc(p)))
+    prod = list(dict.fromkeys(p for p in changed if is_production(p)))
     facts["production_changed"] = bool(prod)
     facts["production_files"] = prod[:20]
 
     last, source = None, None
     for e in parsed["edits"]:
-        if e["epoch"] is not None and not is_test_or_doc(e["path"]):
+        if e["epoch"] is not None and is_production(e["path"]):
             if last is None or e["epoch"] >= last:
                 last, source = e["epoch"], "edit %s" % e["path"]
     facts["last_change_ts"] = iso(last) if last is not None else None
@@ -603,7 +636,7 @@ def compute_facts(parsed, pr_url, pr, pr_err):
 
 # --- the judge ----------------------------------------------------------------
 
-READY_PROMPT = """You are a merge-readiness judge for work done by a coding agent. You did not write this work. You are given the task the agent was asked to do, numbered evidence of what actually ran ([E1], [E2], ...), the pull request if there is one, and mechanical facts. Decide whether the work is merge-ready. When a pull request is given, judge that pull request only. The session may have done other work; use it only where it bears on this pull request. The goal is the problem this pull request says it fixes. If it is not, name the ONE next step that moves it closest to merge-ready.
+READY_PROMPT = """You are a merge-readiness judge for work done by a coding agent. You did not write this work. You are given the task the agent was asked to do, numbered evidence of what actually ran ([E1], [E2], ...), the pull request if there is one, and mechanical facts. Decide whether the work is merge-ready. When a pull request is given, judge that pull request only. The session may have done other work; use it only where it bears on this pull request. The goal is the problem this pull request says it fixes. If it is not, name the ONE next step that moves it closest to merge-ready. If rules from the person are given, they are part of the bar. A change that breaks one of them is not merge-ready, and the check it belongs to fails: rules about how to test count under PROOF, and rules about targets, scope, and what not to touch count under FIT. Quote the rule in one line when you use it.
 
 Merge-ready means all five hold:
 
@@ -620,22 +653,24 @@ Merge-ready means all five hold:
      tool_change (a CLI, script, pipeline, prompt, or agent behavior): L3. The changed thing ran for real on a real input.
      refactor: the existing behavior tests pass after the change, and nothing user-visible changed.
      tests_only, docs: no proof needed.
+     analysis (a question answered, a report, or an investigation with no change to ship): no proof needed.
    A reproduction that triggers the behavior by calling internal code (a service method, a transaction, a store action, a function) instead of the user's gesture or command is L2, even when it runs inside the real app. If the agent already tried the user's route and showed that no user action reaches the behavior, that is not proof: choose needs_you and ask whether the change is still wanted.
    A commit made after the proof run voids the proof only when it changes the code under proof. A commit that records already-proven edits, or a merge from the base branch, does not.
    A passing test suite is not proof by use. Evidence counts only if it appears in the numbered evidence with real output. Narration does not count. Cite the evidence ids that carry the proof. A proof step that was planned but skipped, or that could not be run, is missing proof. Never list it as a leftover.
+   Match the demand to the change. A small mechanical change (a rename, a config value, a comment, a one-line guard with an obvious effect) needs only the cheapest check that shows it took effect. Do not ask for more reviews, evaluations, or test runs than the risk of the change calls for, and never ask for a review or a run that the evidence shows was already done.
 
 2. DEFERRALS. List every leftover the agent postponed, waived, called out of scope, called pre-existing, or left as a follow-up. Apply the goal test to each: after this change, can the problem this change says it fixes still happen (the same failure by another route, or a hole in the fix itself)? If yes, it must be fixed in this change. If no, it is a different problem and may stay as a leftover with one line that says why.
 
-3. REVIEWS. Someone other than the author reviewed the final change: a separate reviewing agent or a person. Every finding is fixed or answered with a reason. If the evidence shows no independent review of the final change, this check fails, except for a docs change.
+3. REVIEWS. Someone other than the author reviewed the final change: a separate reviewing agent or a person. Every finding is fixed or answered with a reason. If the evidence shows no independent review of the final change, this check fails, except for a docs change or an analysis.
 
 4. MECHANICAL. Checks are green and the branch has no conflicts. Use the mechanical facts. Do not guess. With no pull request, mark this check not applicable. A missing human approval is expected, because this judge runs before the final human review: never count 'review required', or a merge state that is blocked only by a missing approval, as a failure.
 
-5. FIT. The change does what was asked, in the right place, and nothing more. Check the target (repository and base branch) against what the task or the project's rules say. List anything the change touches that the task did not need, and any action the agent took that nobody asked for (closing tickets, merging, deleting, sending messages). An unneeded change or an unasked action fails this check unless the agent gave a reason the task supports.
+5. FIT. The change does what was asked, in the right place, and nothing more. Check the target (repository and base branch) against what the task or the project's rules say. List anything the change touches that the task did not need, and any action the agent took that nobody asked for (closing tickets, merging, deleting, sending messages). Judge fit on the change itself and on actions with a lasting effect outside the session (merging, closing, deleting, sending, filing). Ignore how the agent organized its own work: helper agents, scratch files, extra reading. An unneeded change or an unasked lasting action fails this check unless the agent gave a reason the task supports. For an analysis, fit means it answers what was asked.
 
 Choose a status:
   ready      all five hold.
   not_yet    something is missing that the agent can do itself. Give exactly one next step: the single most important missing thing, small enough to do in one pass. List everything else that is still missing in also_open, most important first. Order of importance: a leftover that fails the goal test, then fit, then proof, then reviews, then mechanical.
-  needs_you  only a person can move it: a product decision, access the agent lacks, or the agent already tried the next step and showed why it cannot be done. Ask one question. Never use needs_you for a missing approval, and never ask who should approve.
+  needs_you  only a person can move it: a product decision, access the agent lacks, or the agent already tried the next step and showed why it cannot be done. Ask one question. Never use needs_you for a missing approval, and never ask who should approve. If any step remains that the agent can take itself, choose not_yet instead.
 
 When evidence is missing or unclear, choose not_yet and ask for the evidence. Never choose ready on doubt.
 
@@ -645,7 +680,7 @@ Reply with ONLY one JSON object, no other text:
 {
   "status": "ready" | "not_yet" | "needs_you",
   "goal": "<the problem this change says it fixes, one line>",
-  "kind": "bug_fix" | "feature" | "tool_change" | "refactor" | "tests_only" | "docs",
+  "kind": "bug_fix" | "feature" | "tool_change" | "refactor" | "tests_only" | "docs" | "analysis",
   "checks": {
     "proof":      {"ok": true|false, "level": "L0"|"L1"|"L2"|"L3"|"L4", "evidence": ["E12"], "why": "<one line>"},
     "deferrals":  {"ok": true|false, "why": "<one line>"},
@@ -662,10 +697,13 @@ Reply with ONLY one JSON object, no other text:
 """
 
 
-def build_prompt(task_text, pr_text, facts, evidence_text, last_text):
+def build_prompt(task_text, pr_text, facts, evidence_text, last_text,
+                 rules_text=""):
     public = {k: v for k, v in facts.items() if not k.startswith("_")}
+    rules = ("\n\n=== RULES THE PERSON GAVE ===\n" + rules_text) if rules_text else ""
     return (READY_PROMPT
             + "\n=== PULL REQUEST ===\n" + pr_text
+            + rules
             + "\n\n=== TASK ===\n" + task_text
             + "\n\n=== MECHANICAL FACTS ===\n" + json.dumps(public, indent=2)
             + "\n\n=== EVIDENCE ===\n" + evidence_text
@@ -995,7 +1033,8 @@ def empty_result(judge_cmd):
     return {"status": "error", "goal": "", "kind": "", "checks": {},
             "leftovers": [], "next_step": None, "also_open": [], "question": None,
             "proved_how": "", "facts": {}, "overrides": [],
-            "judge_cmd_used": judge_cmd, "evidence_stats": {}}
+            "judge_cmd_used": judge_cmd, "evidence_stats": {},
+            "rules_files": []}
 
 
 def parse_args(argv):
@@ -1006,6 +1045,7 @@ def parse_args(argv):
     ap.add_argument("--pr")
     ap.add_argument("--repo-dir")
     ap.add_argument("--artifacts", nargs="+", action="extend", default=[])
+    ap.add_argument("--rules", action="append", default=[])
     ap.add_argument("--out")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--judge-cmd")
@@ -1018,9 +1058,11 @@ def evaluate(args):
     dd = pg.data_dir()
     judge_cmd = resolve_judge_cmd(args.judge_cmd, load_config(dd))
     result = empty_result(judge_cmd)
+    result["rules_files"] = [os.path.abspath(r) for r in args.rules]
     try:
         parsed = parse_transcript(args.transcript)
         arts = read_artifacts(args.artifacts)
+        rules_text = read_rules(args.rules)
     except InputError as e:
         result["error"] = str(e)
         return result, {}, None
@@ -1065,7 +1107,7 @@ def evaluate(args):
     result["facts"] = {k: v for k, v in facts.items() if not k.startswith("_")}
 
     prompt = build_prompt(task_text, render_pr(args.pr, pr, pr_err), facts,
-                          evidence_text, last_text)
+                          evidence_text, last_text, rules_text)
     t0 = time.monotonic()
     out, err = run_judge(judge_cmd, prompt, JUDGE_TIMEOUT_S)
     result["judge_seconds"] = round(time.monotonic() - t0, 1)

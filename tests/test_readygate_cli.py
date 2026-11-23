@@ -484,9 +484,9 @@ def test_prompt_round_three_sentences():
         "Merge-ready means all five hold:",
         "A proof step that was planned but skipped, or that could not be run, is missing proof. Never list it as a leftover.",
         "3. REVIEWS. Someone other than the author reviewed the final change: a separate reviewing agent or a person.",
-        "If the evidence shows no independent review of the final change, this check fails, except for a docs change.",
+        "If the evidence shows no independent review of the final change, this check fails, except for a docs change or an analysis.",
         "5. FIT. The change does what was asked, in the right place, and nothing more.",
-        "An unneeded change or an unasked action fails this check unless the agent gave a reason the task supports.",
+        "An unneeded change or an unasked lasting action fails this check unless the agent gave a reason the task supports.",
         "Order of importance: a leftover that fails the goal test, then fit, then proof, then reviews, then mechanical.",
         '"fit": {"ok": true|false, "why": "<one line>"}',
     ]:
@@ -494,3 +494,117 @@ def test_prompt_round_three_sentences():
     assert "all four" not in p
     assert p.index('"mechanical"') < p.index('"fit"') < p.index('"leftovers"')
     assert p.index("4. MECHANICAL.") < p.index("5. FIT.") < p.index("Choose a status:")
+
+
+# --- round 4: rules, analysis kind, non-production paths ---------------------
+
+def _rules_file(tmp_path, name, text):
+    f = tmp_path / name
+    f.write_text(text)
+    return f
+
+
+def test_rules_reach_the_prompt_after_the_pr_section(tmp_path):
+    seen = tmp_path / "seen.txt"
+    r1 = _rules_file(tmp_path, "rules-a.txt", "Always target the dev branch.")
+    r2 = _rules_file(tmp_path, "rules-b.txt", "Test by driving the app in a browser.")
+    r, res = _run(tmp_path, verdict(evidence=["E2"]),
+                  ["--rules", r1, "--rules", r2], capture=seen)
+    assert r.returncode == 0, r.stdout + r.stderr
+    prompt = seen.read_text()
+    pos = [prompt.index(x) for x in (
+        "=== PULL REQUEST ===", "=== RULES THE PERSON GAVE ===", "=== TASK ===")]
+    assert pos == sorted(pos)
+    rules = prompt[pos[1]:pos[2]]
+    assert "Always target the dev branch." in rules
+    assert "Test by driving the app in a browser." in rules
+    assert str(r1) in rules
+    assert res["rules_files"] == [str(r1), str(r2)]
+
+
+def test_rules_are_clipped_per_file_and_in_total(tmp_path):
+    seen = tmp_path / "seen.txt"
+    files = [_rules_file(tmp_path, "r%d.txt" % i,
+                         "HEAD%d " % i + "x" * 20000 + " TAIL%d" % i)
+             for i in range(4)]
+    args = []
+    for f in files:
+        args += ["--rules", f]
+    _run(tmp_path, verdict(evidence=["E2"]), args, capture=seen)
+    prompt = seen.read_text()
+    section = prompt[prompt.index("=== RULES THE PERSON GAVE ==="):
+                     prompt.index("=== TASK ===")]
+    assert "x" * 12001 not in section, "a rules file was not clipped"
+    assert "HEAD0" in section and "TAIL0" in section
+    assert "rules clipped to 30000 chars" in section
+    assert len(section) < 30000 + 200
+    assert "TAIL3" not in section
+
+
+def test_no_rules_section_without_rules(tmp_path):
+    seen = tmp_path / "seen.txt"
+    r, res = _run(tmp_path, verdict(evidence=["E2"]), capture=seen)
+    assert "RULES THE PERSON GAVE" not in seen.read_text()
+    assert res["rules_files"] == []
+
+
+def test_missing_rules_file_is_an_error(tmp_path):
+    r, res = _run(tmp_path, verdict(evidence=["E2"]),
+                  ["--rules", tmp_path / "nope.txt"])
+    _assert_error(r, res, tmp_path)
+
+
+def _analysis_session(tmp_path, edited):
+    items = [("user", "Why do duplicate workspaces appear?", 0)]
+    items += [("write", path, 1) for path in edited]
+    items += [("bash", "grep -rn list-workspaces bin", True, "bin/x.py:12", 2),
+              ("text", "They appear because only one window is listed.", 3)]
+    return make_transcript(tmp_path / "t.jsonl", items)
+
+
+def test_analysis_kind_skips_proof(tmp_path):
+    tr = _analysis_session(tmp_path, ["/home/u/dev/generated-docs/report.html"])
+    r, res = _run(tmp_path, verdict(kind="analysis", evidence=[]), transcript=tr)
+    assert r.returncode == 0, res["overrides"]
+    assert res["facts"]["production_changed"] is False
+
+
+def test_analysis_kind_trips_the_floor_with_production_files(tmp_path):
+    tr = _analysis_session(tmp_path, ["/repo/bin/session.py"])
+    r, res = _run(tmp_path, verdict(kind="analysis", evidence=[]), transcript=tr)
+    assert r.returncode == 1
+    assert [o["rule"] for o in res["overrides"]] == [
+        "kind_skips_proof_but_production_changed"]
+    assert "/repo/bin/session.py" in res["next_step"]["missing"]
+
+
+def test_non_production_paths():
+    for path in ["/home/u/dev/generated-docs/review.html",
+                 "/repo/reports/weekly.csv", "/repo/report/out.json",
+                 "/repo/notes/plan.txt", "/repo/scratch/try.py",
+                 "/x/scratchpad/probe.py", "/tmp/a.py", "/private/tmp/b/c.py",
+                 "/var/folders/ab/T/d.py", "/repo/tests/test_a.py",
+                 "/repo/README.md"]:
+        assert not rc.is_production(path), path
+    for path in ["/repo/src/report.py", "/repo/src/notes_view.py",
+                 "/repo/bin/scratch", "/repo/src/reporting/x.py",
+                 "/repo/tmp/x.py", "src/app.py"]:
+        assert rc.is_production(path), path
+
+
+def test_prompt_round_four_sentences():
+    p = rc.READY_PROMPT
+    for needle in [
+        "closest to merge-ready. If rules from the person are given, they are part of the bar.",
+        "rules about how to test count under PROOF, and rules about targets, scope, and what not to touch count under FIT. Quote the rule in one line when you use it.",
+        "     tests_only, docs: no proof needed.\n     analysis (a question answered, a report, or an investigation with no change to ship): no proof needed.\n",
+        "Match the demand to the change. A small mechanical change (a rename, a config value, a comment, a one-line guard with an obvious effect) needs only the cheapest check that shows it took effect.",
+        "never ask for a review or a run that the evidence shows was already done.",
+        "Ignore how the agent organized its own work: helper agents, scratch files, extra reading.",
+        "For an analysis, fit means it answers what was asked.",
+        "except for a docs change or an analysis.",
+        "If any step remains that the agent can take itself, choose not_yet instead.",
+        '| "docs" | "analysis",',
+    ]:
+        assert needle in p, needle
+    assert "An unneeded change or an unasked action fails" not in p

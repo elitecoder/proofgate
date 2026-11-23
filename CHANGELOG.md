@@ -9,7 +9,8 @@ All notable changes to proofgate are documented here. Format follows
 ### Added
 
 - **`pg-ready`, a standalone ready check.** It reads a session transcript, and
-  optionally a PR and artifact directories, and asks a judge whether the work is
+  optionally a PR, artifact directories, and your standing rules (`--rules`), and
+  asks a judge whether the work is
   merge-ready. If it isn't, you get the one next step, or the one question only a
   person can answer. The judge rules on five checks: proof, deferrals, independent
   review, mechanical state, and fit (the change does what was asked, on the right
@@ -17,14 +18,18 @@ All notable changes to proofgate are documented here. Format follows
   facts (latest run of each check, merge state, approval state, last in-session
   change), and a mechanical floor downgrades any `ready` verdict that fails one of
   the judge's own checks, or has red or pending checks, merge conflicts, no real
-  proof, proof older than the last change, or a `docs` or `tests_only` label on a
-  change that touches production files. A `ready`
+  proof, proof older than the last change, or a `docs`, `tests_only`, or `analysis`
+  label on a change that touches production files. Reports, notes, scratch files,
+  and temp files don't count as production files. A `ready`
   verdict writes a receipt under `ledger/receipts/ready/`. Exit codes: `0` ready,
   `1` not yet, `3` needs a person, `2` error. No hook runs it.
 - With `--pr`, the ready check judges that PR, not the session's first task. A
   missing human approval is never a failure or a question for you, because the check
   runs before that review. `next_step` is one small step, and everything else that's
   still missing goes in `also_open`.
+- The ready check's demands match the change. A small mechanical change needs only
+  the cheapest check that shows it took effect, an analysis needs no proof or review,
+  and fit ignores how the agent organized its own work.
 
 ## [0.3.2] - 2026-11-07
 

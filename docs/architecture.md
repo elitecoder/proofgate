@@ -160,8 +160,8 @@ It's a standalone command. It isn't wired to any hook, and nothing runs it for y
 
 ```
 pg-ready --transcript <session.jsonl> [--pr <PR URL>] [--repo-dir <git dir>]
-         [--artifacts <dir> ...] [--out <file.json>] [--json]
-         [--judge-cmd "<cmd>"] [--max-chars N]
+         [--artifacts <dir> ...] [--rules <file> ...] [--out <file.json>]
+         [--json] [--judge-cmd "<cmd>"] [--max-chars N]
 ```
 
 Exit codes: `0` ready, `1` not_yet, `3` needs_you, `2` error. An error is never
@@ -185,6 +185,12 @@ ready.
   the check goes on without the PR and records the error.
 - From each `--artifacts` dir: the file names, plus the tail of up to five `.md` files,
   newest first.
+- From each `--rules` file: your standing rules in plain text, such as which branch
+  to target or how to test. They go in the prompt under
+  `=== RULES THE PERSON GAVE ===`, right after the PR section, clipped to 12,000
+  characters per file and 30,000 in all. The judge counts them as part of the bar: a
+  testing rule belongs to proof, and a target or scope rule belongs to fit. The result
+  JSON lists the files in `rules_files`. With no `--rules`, the section is left out.
 
 **Mechanical facts.** Code computes these and passes them to the judge:
 
@@ -200,9 +206,12 @@ ready.
 - `last_change_ts`: the last in-session edit to a file that isn't a test or doc. PR
   commit dates don't count. `runs_after_last_change` lists the evidence ids that ran
   after it.
-- `production_changed` and `production_files`: whether the change touches files that
-  aren't tests or docs, taken from the PR's files when a PR is given, else from the
-  session's edits.
+- `production_changed` and `production_files`: whether the change touches production
+  files, taken from the PR's files when a PR is given, else from the session's
+  edits. A file isn't production when it's a test or doc, when any directory in its
+  path is named `generated-docs`, `reports`, `report`, `notes`, `scratch`, or
+  `scratchpad`, or when it sits under `/tmp/`, `/private/tmp/`, or `/var/folders/`.
+  `last_change_ts` uses the same rule.
 
 **The five checks.** The judge (default
 `claude -p --model sonnet --setting-sources '' --strict-mcp-config --no-session-persistence --disable-slash-commands --tools ''`,
@@ -211,16 +220,22 @@ on five checks:
 
 - **Proof:** a level from L0 to L4, with the level each kind of change needs. A
   proof step that was skipped or couldn't run is missing proof, never a leftover.
+  The demand matches the risk: a small mechanical change needs only the cheapest
+  check that shows it took effect, and the judge never asks again for a review or a
+  run the evidence already shows. An `analysis` (a question answered, a report, or an
+  investigation with nothing to ship) needs no proof.
 - **Deferrals:** each leftover gets the goal test: can the problem this change fixes
   still happen?
 - **Reviews:** someone other than the author (a separate reviewing agent or a
   person) reviewed the final change, and every finding is fixed or answered. Only a
-  docs change passes without one.
+  docs change or an analysis passes without one.
 - **Mechanical:** checks are green and the branch has no conflicts.
 - **Fit:** the change does what was asked, on the right repository and base branch,
-  and nothing more. A change the task didn't need, or an action nobody asked for
-  (closing tickets, merging, deleting, sending messages), fails unless the agent gave
-  a reason the task supports.
+  and nothing more. A change the task didn't need, or an unasked action with a lasting
+  effect outside the session (merging, closing, deleting, sending, filing), fails
+  unless the agent gave a reason the task supports. How the agent organized its own
+  work (helper agents, scratch files, extra reading) doesn't count. For an analysis,
+  fit means it answers what was asked.
 
 A verdict without a `fit` entry is still valid; the check reads it as not judged.
 The judge picks `ready`, `not_yet` with one next
@@ -236,7 +251,7 @@ with a next step the code writes, when any of these holds:
   becomes the next step: its `why` is what's missing, with a fixed action and done
   line for that check. The other failed checks' `why` lines go to the front of
   `also_open`.
-- The kind is `docs` or `tests_only`, but `production_changed` is true. The next step
+- The kind is `docs`, `tests_only`, or `analysis`, but `production_changed` is true. The next step
   names up to five production files and asks for proof by use.
 - A `bug_fix`, `feature`, or `tool_change` cites no proof, an id that doesn't exist,
   or a call that errored.
