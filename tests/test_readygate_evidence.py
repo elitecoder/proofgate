@@ -243,3 +243,12 @@ def test_artifacts_list_files_and_tail_newest_md(tmp_path):
     assert "shot.png" in text
     assert "end6" in text and "end2" in text and "end1" not in text
     assert "start6" not in text, "kept the head instead of the tail"
+
+
+def test_test_runner_config_files_are_not_production():
+    for p in ("src/app/scripts/vitest.config.ts", "jest.config.js",
+              "web/playwright.config.ts", "pkg/conftest.py", "pytest.ini"):
+        assert rc.is_test_or_doc(p), p
+    for p in ("src/app/scripts/build.config.ts", "src/vitest-helpers/runner.ts",
+              "config/latest.config.ts"):
+        assert not rc.is_test_or_doc(p), p

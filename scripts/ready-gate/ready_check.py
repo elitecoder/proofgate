@@ -531,12 +531,17 @@ def _indent(s):
 # --- mechanical facts ---------------------------------------------------------
 
 _TESTDOC_WORDS = {"test", "tests", "spec", "specs", "e2e"}
+_TEST_CONFIG_RE = re.compile(
+    r"(^|/)(vitest|jest|playwright|karma|cypress|mocha)\.(config|setup|workspace)\.[a-z]+$"
+    r"|(^|/)(conftest\.py|pytest\.ini|tox\.ini|\.mocharc\.[a-z]+)$")
 
 
 def is_test_or_doc(path):
     p = (path or "").replace("\\", "/")
     low = p.lower()
     if low.endswith(".md") or "/docs/" in low or low.startswith("docs/"):
+        return True
+    if _TEST_CONFIG_RE.search(low):
         return True
     if "__tests__" in low or pg.is_test_path(p):
         return True
