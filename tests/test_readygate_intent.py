@@ -200,3 +200,17 @@ def test_other_undocumented_gaps_do_not_print_the_template(tmp_path):
     r, res, _ = _run(tmp_path, ["--pr", PR], gh=gh, reply=reply)
     assert res["blockers"] == ["undocumented_gaps"]
     assert intentlib.TEMPLATE not in r.stdout
+
+
+def test_unfilled_block_does_not_count():
+    blank = intentlib.TEMPLATE
+    placeholder = (intentlib.TEMPLATE.replace("- Goal:", "- Goal: <the problem to solve>")
+                   .replace("- Target:", "- Target: <repository> into <base branch>"))
+    filled = (intentlib.TEMPLATE.replace("- Goal:", "- Goal: stop the crash")
+              .replace("- Target:", "- Target: app into main"))
+    assert rc.find_intent({"blobs": []}, {"body": blank}) == (None, None)
+    assert rc.find_intent({"blobs": []}, {"body": placeholder}) == (None, None)
+    found, source = rc.find_intent({"blobs": []}, {"body": filled})
+    assert source == "pr" and found["goal"] == "stop the crash"
+    found, source = rc.find_intent({"blobs": [filled]}, {"body": blank})
+    assert source == "transcript"

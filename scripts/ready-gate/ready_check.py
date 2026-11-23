@@ -822,16 +822,24 @@ def is_review(it):
     return "gh pr review" in cmd or ("gh pr view" in cmd and "--comments" in cmd)
 
 
+def _intent_filled(found):
+    """A block counts only when its goal and target are filled in."""
+    def ok(v):
+        v = (v or "").strip()
+        return bool(v) and not (v.startswith("<") and v.endswith(">"))
+    return ok(found.get("goal")) and ok(found.get("target"))
+
+
 def find_intent(parsed, pr):
-    """(fields, source): the pull request body first, then the LAST Intent block
-    in any assistant text or Write/Edit content."""
+    """(fields, source): the pull request body first, then the LAST filled-in
+    Intent block in any assistant text or Write/Edit content."""
     if pr is not None:
         found = intentlib.parse(pr.get("body"))
-        if found is not None:
+        if found is not None and _intent_filled(found):
             return found, "pr"
     for blob in reversed(parsed["blobs"]):
         found = intentlib.parse(blob)
-        if found is not None:
+        if found is not None and _intent_filled(found):
             return found, "transcript"
     return None, None
 
