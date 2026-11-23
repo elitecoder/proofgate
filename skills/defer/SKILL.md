@@ -9,7 +9,7 @@ Record the deferral in `$ARGUMENTS` as durable artifacts. Silent deferral is for
 
 ## 1. Check that the item can be deferred
 
-If the item means the change does not do what it says, do not defer it. Fix it, or narrow the claim.
+If the item means the change does not do what it says, do not defer it. Fix it, or narrow the claim, or ask the person whether they accept the hole. Only a person can accept it; you, a helper, or a bot can't. When the person accepts it, record it as an accepted hole (step 5).
 
 ## 2. Demand a concrete trigger condition
 
@@ -53,6 +53,12 @@ If `gh` is missing or the repo has no remote, skip this step and say so — the 
 ## 5. Add the item to the pull request's Gaps block
 
 When the work has a pull request, add the item to its Gaps block in the format `pg-ready --gaps-block` prints.
+
+For an accepted hole, put who accepted it and the date before `Revisit:`, and use the ticket or the revisit trigger:
+
+```
+- [ ] `g-5d6e7f8` (fit) <the hole, one line> Accepted: <who>, <YYYY-MM-DD>. Revisit: <ticket or trigger>
+```
 
 ## 6. Echo both artifacts
 

@@ -103,7 +103,8 @@ def test_parse_prints_json(tmp_path):
     assert r.returncode == 0
     out = json.loads(r.stdout)
     assert out["gaps"] == [{"id": C, "checked": False, "kind": "fit",
-                            "text": "logger also touched", "revisit_when": "next sprint"}]
+                            "text": "logger also touched", "revisit_when": "next sprint",
+                            "accepted_by": None, "accepted_on": None}]
     assert out["closes"] == [{"id": A, "from": 1}]
 
 

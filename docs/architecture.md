@@ -372,7 +372,8 @@ reports findings:
 **Code decides the status.** From those findings, code computes `blockers`, in this
 order:
 
-1. `defeating_gap`: a gap with `defeats_claim: true`.
+1. `defeating_gap`: a gap with `defeats_claim: true` and `decision: none`. The step
+   tells the session to fix it in this change, or to say in the PR why it's left.
 2. `contradicted_claim`: a claim in the `contradicted` state.
 3. `unverified_claim`: a claim in the `unverified` state.
 4. `undocumented_gaps`: a gap with `documented: false`.
@@ -381,6 +382,37 @@ order:
    unknown, never a conflict). The judge's `mechanical.ok: false` adds to this
    blocker only when the code facts already show one of these; otherwise code
    ignores it and records `mechanical_overruled`.
+6. `hole_needs_person`: a gap with `defeats_claim: true` and `decision: declined`.
+   Only a person can clear it.
+
+**A known hole in the fix.** For each gap with `defeats_claim: true`, the judge also
+reports `decision`, `decision_reason` (one line), and `decision_evidence` (an
+evidence id or a PR note):
+
+- `declined`: the session or the PR author chose not to fix it and says so in the
+  record, the PR text, or a review-thread reply (a trade-off, a deferral to a
+  ticket, a refusal).
+- `accepted`: a person accepted it after it was raised, in a user message in the
+  record or a PR comment or review by a human. The session, a helper, or a bot never
+  counts. The judge also reports `accepted_by` and `accepted_on`.
+- `none`: neither. Any other value reads as `none`.
+
+Code routes each one:
+
+- `none` blocks as `defeating_gap`.
+- `declined` adds `hole_needs_person`, and code writes the `question` from the gap:
+  its id and text, why the session left it, and the two choices (accept it and
+  track it, or fix it in this PR). The status is `needs_you` only when no blocker the
+  agent can clear is left (no `defeating_gap`, no text fix, no failing check). Until
+  then the status is `not_yet` with the agent's step, the result carries the
+  question, records `hole_question_after_agent_steps`, and the signal ends with
+  `Then a person decides (hole_needs_person): <question>`. When the status is
+  `needs_you`, the signal adds a `Blocker: hole_needs_person` line above the
+  question.
+- `accepted` no longer blocks as a hole. It goes in the Gaps block with an
+  `Accepted: <who>, <date>.` part, and like any gap it must be written in the PR
+  text, or `undocumented_gaps` applies. A claim it still contradicts stays a
+  `contradicted_claim` text fix.
 
 `contradicted_claim`, `unverified_claim`, and `undocumented_gaps` are text fixes:
 the work may be fine, and only the words need to change. A contradicted claim is
@@ -431,8 +463,12 @@ SHA-1 of `<PR URL or transcript path>|<gap text, lowercased, whitespace collapse
 ## Gaps
 <!-- proofgate:gaps v1 -->
 - [ ] `g-1a2b3c4` (proof) No browser run of the export button. Revisit: before the next release
+- [ ] `g-5d6e7f8` (fit) A retry can write the row twice. Accepted: a reviewer, 2026-11-20. Revisit: when ticket 12 closes
 <!-- /proofgate:gaps -->
 ```
+
+The `Accepted:` part sits before `Revisit:` and isn't part of the gap text, so it
+doesn't change the gap id.
 
 `pg-ready --gaps-block` prints only that block. No command writes to a PR; you or
 the agent paste the block into the PR's Gaps section.
@@ -509,9 +545,11 @@ pg-gaps parse <file>
 - `list` reads merged PRs with
   `gh pr list --repo <r> --state merged --search "proofgate:gaps in:body"` (200 by
   default) and prints each gap's id, age in days since merge, PR number, kind, text,
-  and revisit line, oldest first. `--state` defaults to `open`.
-- `digest` counts open gaps by kind and by age (under 7 days, 7 to 30, over 30), then
-  lists the 10 oldest.
+  and revisit line, oldest first. `--state` defaults to `open`. An accepted gap shows
+  `ACCEPTED by <who> on <date>`, and its JSON row carries `accepted_by` and
+  `accepted_on`. It stays open until it's closed.
+- `digest` counts open gaps by kind and by age (under 7 days, 7 to 30, over 30),
+  counts the accepted ones, then lists the 10 oldest.
 - `parse` prints the gaps and close lines in a file as JSON.
 
 Any `gh` failure prints a plain error and exits `2`.

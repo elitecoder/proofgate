@@ -64,6 +64,15 @@ All notable changes to proofgate are documented here. Format follows
 - The judge counts a successful check on the head commit as support for a claim
   that a suite, lint, or build passes, when the check names that suite. The facts
   name that commit in `checks.head`.
+- **A known hole in the fix goes to a person.** For each gap that defeats the
+  change's claim, the judge reports `decision` (`none`, `declined`, or `accepted`),
+  `decision_reason`, and `decision_evidence`. `none` blocks as `defeating_gap`, and
+  the step now says to fix it or say in the PR why it's left. `declined` adds the
+  `hole_needs_person` blocker and a question that code writes from the gap and the
+  reason; the status is `needs_you` once nothing the agent can clear is left. An
+  `accepted` hole doesn't block as a hole; it must be written in the Gaps block
+  with `Accepted: <who>, <date>.` before `Revisit:`. `pg-gaps list` and `digest`
+  show accepted gaps, and `/defer` says how to record one.
 - `pg-ready --gaps-block` prints a Gaps block with a stable id per gap, ready to paste
   into the PR. Nothing writes to a PR for you.
 - **`pg-gaps`, so gaps stop getting lost.** It reads Gaps blocks back from merged PRs:

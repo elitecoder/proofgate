@@ -103,7 +103,8 @@ def test_defeating_gap_blocks(tmp_path):
     assert r.returncode == 1
     assert res["blockers"] == ["defeating_gap"]
     assert "the import path still crashes" in res["next_step"]["missing"]
-    assert res["next_step"]["action"].startswith("Fix it in this change, or narrow")
+    assert res["next_step"]["action"].startswith(
+        "Fix it in this change, or say in the pull request why you're leaving it")
 
 
 def test_undocumented_gaps_block_with_the_paste_ready_block(tmp_path):
@@ -469,11 +470,11 @@ def test_prompt_is_the_current_text():
         "STEP 1. FIND THE GAPS.", "STEP 2. ANSWER TWO QUESTIONS FOR EACH GAP.",
         "STEP 3. CHECK THE CLAIMS.", "STEP 4. MECHANICAL.", "CHOOSE A STATUS.",
         STEP3_TEXT,
-        '"gaps": [{"text": "<one line>", "kind": "proof" | "leftover" | "review" | "fit", "defeats_claim": true | false, "documented": true | false, "revisit_when": "<one line>"}],',
+        '"gaps": [{"text": "<one line>", "kind": "proof" | "leftover" | "review" | "fit", "defeats_claim": true | false, "documented": true | false, "revisit_when": "<one line>", "decision": "none" | "declined" | "accepted", "decision_reason": "<one line>", "decision_evidence": "<E12, or the pull request note>", "accepted_by": "<who, or empty>", "accepted_on": "<YYYY-MM-DD, or empty>"}],',
         '"claims": [{"claim": "<short quote>", "state": "supported" | "unverified" | "contradicted", "evidence": ["E12"], "why": "<one line>"}],\n',
-        "  ready      no claim is contradicted or unverified, no gap defeats the claim, every gap is documented, and mechanical passes or does not apply.\n",
+        "  ready      no claim is contradicted or unverified, no gap defeats the claim unless a person accepted it, every gap is documented, and mechanical passes or does not apply.\n",
         "  not_yet    something is missing that the agent can do itself. Give exactly one next step, the first that applies:\n"
-        "               1. a gap that defeats the claim: fix it in this change, or narrow the title and description to what the change really does.\n"
+        "               1. a gap that defeats the claim with decision none: fix it in this change, or say in the pull request why it is left.\n"
         "               2. text fixes, all in one step: correct each contradicted claim so it matches the change; for each unverified claim, cite where its evidence lives or reword it as unverified; and write every undocumented gap into the pull request's Gaps section. Put the lines to add in the action, ready to paste.\n"
         "               3. mechanical: name the failing checks or the conflict.\n"
         "             List everything else",

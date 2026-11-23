@@ -6,7 +6,10 @@ A Gaps block lives in a pull request body:
     ## Gaps
     <!-- proofgate:gaps v1 -->
     - [ ] `g-1a2b3c4` (proof) <text> Revisit: <when>
+    - [ ] `g-5d6e7f8` (fit) <text> Accepted: <who>, <date>. Revisit: <when>
     <!-- /proofgate:gaps -->
+
+An `Accepted:` part records that a person accepted a known hole in the fix.
 
 A gap is closed when its own line is checked, or when any merged pull request
 carries a close line: - [x] closes `g-1a2b3c4` (optionally `from #12`).
@@ -28,6 +31,7 @@ DEFAULT_LIMIT = 200
 _BLOCK_RE = re.compile(re.escape(BLOCK_START) + r"(.*?)" + re.escape(BLOCK_END), re.S)
 _GAP_RE = re.compile(
     r"^\s*- \[([ xX])\] `(g-[0-9a-f]{7})` \(([^)]*)\) (.*?)(?: Revisit: (.*))?\s*$")
+_ACCEPTED_RE = re.compile(r"^(.*?) Accepted: (.+), ([^,]+?)\.$")
 _CLOSE_RE = re.compile(
     r"^\s*- \[[xX]\] closes `(g-[0-9a-f]{7})`(?: from #(\d+))?\s*$", re.M)
 
@@ -43,8 +47,11 @@ def gap_id(scope, text):
 
 
 def gap_line(g):
-    return "- [ ] `%s` (%s) %s Revisit: %s" % (
-        g["id"], _one_line(g.get("kind")) or "gap", _one_line(g.get("text")),
+    accepted = (" Accepted: %s, %s." % (_one_line(g["accepted_by"]),
+                                         _one_line(g.get("accepted_on")) or "(no date)")
+                if g.get("accepted_by") else "")
+    return "- [ ] `%s` (%s) %s%s Revisit: %s" % (
+        g["id"], _one_line(g.get("kind")) or "gap", _one_line(g.get("text")), accepted,
         _one_line(g.get("revisit_when")) or "(not stated)")
 
 
@@ -61,9 +68,15 @@ def parse(text):
         for line in block.splitlines():
             m = _GAP_RE.match(line)
             if m:
+                gap_text, by, on = m.group(4).strip(), None, None
+                a = _ACCEPTED_RE.match(gap_text)
+                if a:
+                    gap_text, by, on = (a.group(1).strip(), a.group(2).strip(),
+                                        a.group(3).strip())
                 gaps.append({"id": m.group(2), "checked": m.group(1) != " ",
-                             "kind": m.group(3), "text": m.group(4).strip(),
-                             "revisit_when": (m.group(5) or "").strip()})
+                             "kind": m.group(3), "text": gap_text,
+                             "revisit_when": (m.group(5) or "").strip(),
+                             "accepted_by": by, "accepted_on": on})
     closes = [{"id": m.group(1), "from": int(m.group(2)) if m.group(2) else None}
               for m in _CLOSE_RE.finditer(text or "")]
     return {"gaps": gaps, "closes": closes}
@@ -122,6 +135,7 @@ def collect(prs, now=None):
             rows.append({
                 "id": g["id"], "kind": g["kind"], "text": g["text"],
                 "revisit_when": g["revisit_when"], "pr": p.get("number"),
+                "accepted_by": g["accepted_by"], "accepted_on": g["accepted_on"],
                 "pr_url": p.get("url"), "merged_at": p.get("mergedAt"),
                 "age_days": int((now - merged) // 86400) if merged else None,
                 "state": "closed" if closed else "open",
@@ -133,8 +147,11 @@ def collect(prs, now=None):
 
 def _row_text(r):
     age = "%dd" % r["age_days"] if r["age_days"] is not None else "?d"
-    return "%s  %s  #%s  (%s)  %s  Revisit: %s" % (
-        r["id"], age, r["pr"], r["kind"], r["text"], r["revisit_when"] or "(not stated)")
+    accepted = ("  ACCEPTED by %s on %s" % (r["accepted_by"], r["accepted_on"])
+                if r.get("accepted_by") else "")
+    return "%s  %s  #%s  (%s)%s  %s  Revisit: %s" % (
+        r["id"], age, r["pr"], r["kind"], accepted, r["text"],
+        r["revisit_when"] or "(not stated)")
 
 
 def digest(rows):
@@ -146,6 +163,7 @@ def digest(rows):
         bucket = "under 7 days" if a < 7 else "7 to 30 days" if a <= 30 else "over 30 days"
         by_age[bucket] += 1
     return {"open": len(open_rows), "by_kind": by_kind, "by_age": by_age,
+            "accepted": sum(1 for r in open_rows if r.get("accepted_by")),
             "oldest": open_rows[:10]}
 
 
@@ -195,6 +213,7 @@ def main(argv=None):
         return 0
     lines = ["Open gaps: %d" % d["open"], "By kind:"]
     lines += ["  %s: %d" % (k, n) for k, n in sorted(d["by_kind"].items())] or ["  none"]
+    lines.append("Accepted holes (open, tracked): %d" % d["accepted"])
     lines.append("By age:")
     lines += ["  %s: %d" % (k, n) for k, n in d["by_age"].items()]
     lines.append("Oldest open:")
