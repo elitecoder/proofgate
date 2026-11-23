@@ -82,10 +82,18 @@ def test_contradicted_claim_blocks(tmp_path):
                                                   state="contradicted")]))
     assert r.returncode == 1
     assert res["blockers"] == ["contradicted_claim"]
-    assert res["text_only"] is False
-    assert '"tested end to end"' in res["next_step"]["missing"]
-    assert res["next_step"]["action"].startswith("Correct the claim")
+    assert res["text_only"] is True and res["next_step_by_code"] is True
+    assert res["next_step"]["missing"] == "1 claim is contradicted by the evidence."
+    assert res["next_step"]["action"].startswith(
+        "Correct each claim below so it matches the change")
+    assert ('- "tested end to end" (the run failed) Correct this statement so it '
+            'matches the change, and list anything it leaves undone as a gap.'
+            ) in res["next_step"]["action"]
     assert [o["rule"] for o in res["overrides"]] == ["ready_with_blockers"]
+    assert r.stdout.splitlines()[5:] == [
+        "Claims to correct:",
+        '- "tested end to end" (the run failed) Correct this statement so it matches '
+        'the change, and list anything it leaves undone as a gap.']
     assert _receipts(tmp_path) == []
 
 
@@ -145,9 +153,15 @@ def test_mechanical_blocks_on_conflicts(tmp_path):
                 "conflicts. Don't rebase.") in res["next_step"]["action"]
 
 
-def test_mechanical_blocks_when_the_judge_says_so(tmp_path):
+def test_judge_mechanical_false_counts_only_with_a_code_problem(tmp_path):
     r, res = _run(tmp_path, verdict(mechanical={"ok": False, "why": "lint is red"}))
+    assert r.returncode == 0 and res["blockers"] == []
+    assert [o["rule"] for o in res["overrides"]] == ["mechanical_overruled"]
+    gh = fake_gh(tmp_path, pr_json([check_run("unit")], mergeable="CONFLICTING"))
+    r, res = _run(tmp_path, verdict(mechanical={"ok": False, "why": "lint is red"}),
+                  ["--pr", PR], path_prefix=gh)
     assert res["blockers"] == ["mechanical"]
+    assert "merge conflicts" in res["next_step"]["missing"]
     assert "lint is red" in res["next_step"]["missing"]
 
 
@@ -176,16 +190,16 @@ def test_blocker_order_and_also_open(tmp_path):
                 claim("all review findings addressed", state="contradicted")],
         gaps=[gap("retry path untested", kind="proof", defeats=True, documented=False)],
         also_open=["judge item"]), ["--pr", PR], path_prefix=gh)
-    assert res["blockers"] == ["contradicted_claim", "defeating_gap",
+    assert res["blockers"] == ["defeating_gap", "contradicted_claim",
                                "unverified_claim", "undocumented_gaps", "mechanical"]
     assert res["text_only"] is False
-    assert '"all review findings addressed"' in res["next_step"]["missing"]
-    assert len(res["also_open"]) == 4
-    assert "retry path untested" in res["also_open"][0]
-    assert res["also_open"][1] == ("1 claim is not shown by this record; 1 gap is "
-                                   "not written down where the reviewer will see it.")
-    assert "e2e (failure)" in res["also_open"][2]
-    assert res["also_open"][3] == "judge item"
+    assert "retry path untested" in res["next_step"]["missing"]
+    assert len(res["also_open"]) == 3
+    assert res["also_open"][0] == (
+        "1 claim is contradicted by the evidence; 1 claim is not shown by this record; "
+        "1 gap is not written down where the reviewer will see it.")
+    assert "e2e (failure)" in res["also_open"][1]
+    assert res["also_open"][2] == "judge item"
 
 
 def test_needs_you_with_a_question_stays(tmp_path):
@@ -453,15 +467,16 @@ def test_prompt_is_the_current_text():
         '"gaps": [{"text": "<one line>", "kind": "proof" | "leftover" | "review" | "fit", "defeats_claim": true | false, "documented": true | false, "revisit_when": "<one line>"}],',
         '"claims": [{"claim": "<short quote>", "state": "supported" | "unverified" | "contradicted", "evidence": ["E12"], "why": "<one line>"}],\n',
         "  ready      no claim is contradicted or unverified, no gap defeats the claim, every gap is documented, and mechanical passes or does not apply.\n",
-        "               1. a contradicted claim: correct the claim, or do the work that makes it true.\n"
-        "               2. a gap that defeats the claim: fix it in this change, or narrow the title and description to what the change really does.\n"
-        "               3. text fixes, all in one step: for each unverified claim, cite where its evidence lives or reword it as unverified; and write every undocumented gap into the pull request's Gaps section. Put the lines to add in the action, ready to paste.\n"
-        "               4. mechanical: name the failing checks or the conflict.\n"
+        "  not_yet    something is missing that the agent can do itself. Give exactly one next step, the first that applies:\n"
+        "               1. a gap that defeats the claim: fix it in this change, or narrow the title and description to what the change really does.\n"
+        "               2. text fixes, all in one step: correct each contradicted claim so it matches the change; for each unverified claim, cite where its evidence lives or reword it as unverified; and write every undocumented gap into the pull request's Gaps section. Put the lines to add in the action, ready to paste.\n"
+        "               3. mechanical: name the failing checks or the conflict.\n"
         "             List everything else",
     ]:
         assert needle in p, needle
     for gone in ('"checks"', '"leftovers"', "Merge-ready means", "5. FIT.",
-                 "unsupported", '"supported": true', "3. undocumented gaps:"):
+                 "unsupported", '"supported": true', "3. undocumented gaps:",
+                 "1. a contradicted claim", "4. mechanical"):
         assert gone not in p, gone
     assert p.endswith('"proved_how": "<one line, or empty when not proven>"\n}\n')
 
@@ -703,14 +718,19 @@ def test_old_boolean_claim_shape_maps():
     assert [c["state"] for c in v["claims"]] == ["supported", "unverified"]
 
 
-def test_contradicted_claim_outranks_everything(tmp_path):
+def test_defeating_gap_outranks_a_contradicted_claim(tmp_path):
     r, res = _run(tmp_path, verdict(
         claims=[claim("a", state="unverified"), claim("no known gaps",
                                                       state="contradicted")],
-        gaps=[gap("b", defeats=True, documented=False)],
-        mechanical={"ok": False, "why": "red"}))
-    assert res["blockers"][0] == "contradicted_claim"
-    assert '"no known gaps"' in res["next_step"]["missing"]
+        gaps=[gap("b", defeats=True, documented=False)]))
+    assert res["blockers"] == ["defeating_gap", "contradicted_claim",
+                               "unverified_claim", "undocumented_gaps"]
+    assert res["text_only"] is False
+    assert res["next_step"]["missing"].startswith("A gap defeats the change's claim: b")
+    r, res = _run(tmp_path, verdict(claims=[claim("no known gaps", state="contradicted")],
+                                    gaps=[gap("c", documented=False)]))
+    assert res["blockers"] == ["contradicted_claim", "undocumented_gaps"]
+    assert res["text_only"] is True
 
 
 def test_unverified_claims_and_gaps_share_one_step(tmp_path):
@@ -762,3 +782,96 @@ def test_a_work_blocker_makes_text_only_false(tmp_path):
     assert "e2e (failure)" in res["also_open"][0]
     r, res = _run(tmp_path, verdict(evidence=["E2"]))
     assert res["blockers"] == [] and res["text_only"] is False
+
+
+# --- contradicted claims are text fixes; pending checks wait ----------------------
+
+def test_three_part_text_step_in_order(tmp_path):
+    g = gap("no browser run", kind="proof", documented=False)
+    r, res = _run(tmp_path, verdict(
+        claims=[claim("e2e passes", state="unverified"),
+                claim("all review comments addressed", state="contradicted",
+                      why="one comment is still open")],
+        gaps=[g]))
+    assert res["blockers"] == ["contradicted_claim", "unverified_claim",
+                               "undocumented_gaps"]
+    assert res["text_only"] is True and res["also_open"] == []
+    step = res["next_step"]
+    assert step["missing"] == (
+        "1 claim is contradicted by the evidence; 1 claim is not shown by this record; "
+        "1 gap is not written down where the reviewer will see it.")
+    action = step["action"]
+    assert action.startswith("Fix the text in one pass: correct each contradicted claim")
+    assert action.index("Claims to correct:") < action.index("Claims to cite or reword:") \
+        < action.index(res["gaps_block"])
+    assert '- "all review comments addressed" (one comment is still open) ' + \
+        rc.CORRECT_LINE in action
+    assert step["done_when"].startswith(
+        "Every contradicted claim is corrected to match the change and every listed claim")
+    out = r.stdout
+    assert out.index("Claims to correct:") < out.index("Claims to cite or reword:") \
+        < out.index(res["gaps_block"])
+
+
+def _pending_pr(tmp_path, *runs, **over):
+    return fake_gh(tmp_path, pr_json(list(runs), **over))
+
+
+def test_pending_checks_wait_instead_of_blocking(tmp_path):
+    gh = _pending_pr(tmp_path, check_run("unit"),
+                     check_run("e2e", None, status="IN_PROGRESS"),
+                     check_run("lint", None, status="QUEUED"))
+    r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR], path_prefix=gh)
+    assert r.returncode == 0, res["overrides"]
+    assert res["status"] == "ready" and res["blockers"] == []
+    assert res["waiting_on_checks"] is True
+    assert res["pending_checks"] == ["e2e", "lint"]
+    assert "receipt" not in res and _receipts(tmp_path) == []
+    assert r.stdout.splitlines()[:3] == [
+        "Merge-ready.", "Proved: ran the real export and saw the file",
+        "Waiting on checks: e2e, lint"]
+
+
+def test_pending_checks_with_other_blockers_follow_them(tmp_path):
+    gh = _pending_pr(tmp_path, check_run("e2e", None, status="IN_PROGRESS"))
+    r, res = _run(tmp_path, verdict(evidence=["E2"], gaps=[gap("x", documented=False)]),
+                  ["--pr", PR], path_prefix=gh)
+    assert res["status"] == "not_yet" and res["blockers"] == ["undocumented_gaps"]
+    assert res["waiting_on_checks"] is True
+
+
+def test_green_checks_write_the_receipt_and_do_not_wait(tmp_path):
+    gh = _pending_pr(tmp_path, check_run("unit"))
+    r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR], path_prefix=gh)
+    assert r.returncode == 0
+    assert res["waiting_on_checks"] is False and res["pending_checks"] == []
+    assert len(_receipts(tmp_path)) == 1
+    assert "Waiting on checks" not in r.stdout
+
+
+def test_a_failing_check_still_blocks(tmp_path):
+    gh = _pending_pr(tmp_path, check_run("unit", "FAILURE"),
+                     check_run("e2e", None, status="IN_PROGRESS"))
+    r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR], path_prefix=gh)
+    assert r.returncode == 1 and res["blockers"] == ["mechanical"]
+    assert res["waiting_on_checks"] is False
+    assert "unit (failure)" in res["next_step"]["missing"]
+    assert "e2e (pending)" in res["next_step"]["missing"]
+
+
+def test_unreadable_checks_still_block(tmp_path):
+    gh = fake_gh(tmp_path, fail=True)
+    r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR], path_prefix=gh)
+    assert "mechanical" in res["blockers"] and res["waiting_on_checks"] is False
+    assert _receipts(tmp_path) == []
+
+
+def test_judge_mechanical_false_is_overruled_on_pending_and_on_green(tmp_path):
+    for runs in ([check_run("unit"), check_run("e2e", None, status="IN_PROGRESS")],
+                 [check_run("unit")]):
+        gh = _pending_pr(tmp_path, *runs)
+        r, res = _run(tmp_path, verdict(evidence=["E2"], mechanical={
+            "ok": False, "why": "e2e has not finished"}), ["--pr", PR], path_prefix=gh)
+        assert r.returncode == 0, res["overrides"]
+        assert res["status"] == "ready" and res["blockers"] == []
+        assert "mechanical_overruled" in [o["rule"] for o in res["overrides"]]

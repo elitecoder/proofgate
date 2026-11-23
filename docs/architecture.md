@@ -286,18 +286,32 @@ reports findings:
 **Code decides the status.** From those findings, code computes `blockers`, in this
 order:
 
-1. `contradicted_claim`: a claim in the `contradicted` state.
-2. `defeating_gap`: a gap with `defeats_claim: true`.
+1. `defeating_gap`: a gap with `defeats_claim: true`.
+2. `contradicted_claim`: a claim in the `contradicted` state.
 3. `unverified_claim`: a claim in the `unverified` state.
 4. `undocumented_gaps`: a gap with `documented: false`.
-5. `mechanical`: red, pending, or unreadable checks, merge conflicts (`mergeable` is
-   `CONFLICTING` or `mergeStateStatus` is `DIRTY`; null is unknown, never a
-   conflict), or `mechanical.ok: false`.
+5. `mechanical`: failing or unreadable checks, a PR with no checks, or merge
+   conflicts (`mergeable` is `CONFLICTING` or `mergeStateStatus` is `DIRTY`; null is
+   unknown, never a conflict). The judge's `mechanical.ok: false` adds to this
+   blocker only when the code facts already show one of these; otherwise code
+   ignores it and records `mechanical_overruled`.
 
-`unverified_claim` and `undocumented_gaps` are text fixes: the work may be fine, and
-only the words need to change. They share one step, which lists each unverified
-claim to cite (where its evidence lives) or reword as unverified, then gives the Gaps
-block to paste. `text_only` in the result is true when every blocker is a text fix.
+`contradicted_claim`, `unverified_claim`, and `undocumented_gaps` are text fixes:
+the work may be fine, and only the words need to change. A contradicted claim is
+usually a stale or wrong statement in the PR text, such as a ticked box for
+something not done. They share one step with up to three parts, in order: the
+claims to correct ("Correct this statement so it matches the change, and list
+anything it leaves undone as a gap"), the claims to cite (where their evidence
+lives) or reword as unverified, then the Gaps block to paste (and the empty Intent
+block when that gap fired). `text_only` in the result is true when every blocker is
+a text fix.
+
+**Pending checks wait.** Checks that are only pending (none failing, at least one
+queued or in progress) aren't a blocker: the merge waits for them anyway. The result
+carries `waiting_on_checks: true` and the names in `pending_checks`, and the status
+follows the other blockers, so work can be `ready` (exit `0`) while it waits. No
+receipt is written while `waiting_on_checks` is true, and the ready signal adds a
+`Waiting on checks: <names>` line.
 
 Code adds its own proof gaps (`kind: proof`, `documented: false`,
 `defeats_claim: false`), each recorded in `overrides`:
@@ -337,7 +351,8 @@ SHA-1 of `<PR URL or transcript path>|<gap text, lowercased, whitespace collapse
 `pg-ready --gaps-block` prints only that block. No command writes to a PR; you or
 the agent paste the block into the PR's Gaps section.
 
-**Output.** The result JSON (`status`, `blockers`, `text_only`, `goal`, `kind`,
+**Output.** The result JSON (`status`, `blockers`, `text_only`,
+`waiting_on_checks`, `pending_checks`, `goal`, `kind`,
 `proof`, `gaps`
 with ids, `claims`, `mechanical`, `next_step`, `also_open`, `question`,
 `proved_how`, `gaps_block`, `next_step_by_code`, `facts`, `overrides`,
@@ -345,10 +360,12 @@ with ids, `claims`, `mechanical`, `next_step`, `also_open`, `question`,
 `judge_cmd_used`, `judge_seconds`) goes to `--out` and, with `--json`, to stdout.
 Without `--json`, you get a short text signal: `Not merge-ready yet.` followed by
 `Missing:`, `Do:`, and `Done when:` lines; when the step is the code-built text fix,
-the claims to cite or reword and the Gaps block follow; then an `Also open:` list. A ready signal lists each written-down
+the claims to correct, the claims to cite or reword, and the Gaps block follow;
+then an `Also open:` list. A ready signal lists each written-down
 gap.
 
-**Receipt.** Only on `ready`, the check writes
+**Receipt.** Only on `ready`, and only when no check is still pending, the check
+writes
 `$CLAUDE_PLUGIN_DATA/ledger/receipts/ready/<key>.json`, where the key is the
 sanitized PR URL or, with no PR, a hash of the transcript path. It records the
 verdict, the proof, the claims, the gaps and the Gaps block, each cited proof call

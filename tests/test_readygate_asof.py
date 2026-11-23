@@ -101,9 +101,10 @@ def test_checks_as_of_latest_run_and_in_progress_is_pending(tmp_path):
     assert states == {"unit": "success", "e2e": "pending", "slow": "pending"}
     assert res["facts"]["as_of_counts"]["check_runs_dropped"] == 1
     assert res["facts"]["checks_green"] is False
-    assert r.returncode == 1
-    assert res["blockers"] == ["mechanical"]
-    assert "e2e (pending)" in res["next_step"]["action"]
+    assert r.returncode == 0, "pending checks wait; they don't block"
+    assert res["status"] == "ready" and res["blockers"] == []
+    assert res["waiting_on_checks"] is True
+    assert res["pending_checks"] == ["e2e", "slow"]
 
 
 def test_check_runs_failure_degrades_like_a_gh_failure(tmp_path):
