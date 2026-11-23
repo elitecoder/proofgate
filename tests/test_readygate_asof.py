@@ -239,3 +239,102 @@ def test_a_check_carries_its_summary_only_once_it_completed(tmp_path):
     texts = {c["name"]: c["text"] for c in res["facts"]["checks"]["latest"]}
     assert texts == {"unit": "Unit DONE SUMMARY", "e2e": ""}
     assert "/status" not in _gh_log(tmp_path)
+
+
+def _edits_page(*nodes, more=False):
+    return json.dumps({"data": {"repository": {"pullRequest": {"userContentEdits": {
+        "pageInfo": {"hasNextPage": more, "endCursor": "c1" if more else None},
+        "nodes": [{"editedAt": when, "diff": text} for when, text in nodes]}}}}})
+
+
+def _renames_page(*events):
+    return json.dumps({"data": {"repository": {"pullRequest": {"timelineItems": {
+        "pageInfo": {"hasNextPage": False, "endCursor": None},
+        "nodes": [{"createdAt": when, "previousTitle": prev, "currentTitle": cur}
+                  for when, prev, cur in events]}}}}})
+
+
+def _pr_sec(prompt):
+    return prompt[prompt.index("=== PULL REQUEST ==="):prompt.index("=== TASK ===")]
+
+
+def test_body_and_title_are_the_text_at_the_time(tmp_path):
+    edits = (_edits_page((ts(30), "BODY V3 LATER"), more=True) + "\n"
+             + _edits_page((ts(8), "BODY V2 AT TIME"), (ts(0), "BODY V1")))
+    renames = _renames_page((ts(8), "First title", "Mid title"),
+                            (ts(30), "Mid title", "Final title"))
+    gh = fake_gh(tmp_path, _pr(title="Final title", body="BODY V3 LATER"),
+                 check_runs=GREEN, compare=DIFF, body_edits=edits, renames=renames)
+    _, res, prompt = _go(tmp_path, verdict(evidence=["E1"]), gh)
+    f = res["facts"]
+    assert f["as_of_body_source"] == "history" and f["as_of_title_source"] == "history"
+    assert "as_of_text_error" not in f
+    pr_sec = _pr_sec(prompt)
+    assert "BODY (as it stood at the as-of time):\nBODY V2 AT TIME" in pr_sec
+    assert "TITLE (as it stood at the as-of time): Mid title" in pr_sec
+    assert "BODY V3" not in pr_sec and "Final title" not in pr_sec
+    log = _gh_log(tmp_path)
+    assert log.count("api graphql --paginate") == 2
+    assert "-F number=7" in log and "-f owner=example" in log
+
+
+def test_history_that_starts_after_the_time_gives_the_oldest_text(tmp_path):
+    edits = _edits_page((ts(30), "BODY LATE"), (ts(20), "BODY EARLIEST KNOWN"))
+    renames = _renames_page((ts(20), "Title before", "Title after"))
+    gh = fake_gh(tmp_path, _pr(title="Title after"), check_runs=GREEN, compare=DIFF,
+                 body_edits=edits, renames=renames)
+    _, res, prompt = _go(tmp_path, verdict(evidence=["E1"]), gh)
+    pr_sec = _pr_sec(prompt)
+    assert "BODY (as it stood at the as-of time):\nBODY EARLIEST KNOWN" in pr_sec
+    assert "TITLE (as it stood at the as-of time): Title before" in pr_sec
+    assert res["facts"]["as_of_body_source"] == "history"
+
+
+def test_a_pr_never_edited_keeps_its_text_as_the_text_at_the_time(tmp_path):
+    gh = fake_gh(tmp_path, _pr(title="Only title", body="ONLY BODY"), check_runs=GREEN,
+                 compare=DIFF, body_edits=_edits_page(), renames=_renames_page())
+    _, res, prompt = _go(tmp_path, verdict(evidence=["E1"]), gh)
+    f = res["facts"]
+    assert f["as_of_body_source"] == "unedited" and f["as_of_title_source"] == "unedited"
+    pr_sec = _pr_sec(prompt)
+    assert "BODY (as it stood at the as-of time):\nONLY BODY" in pr_sec
+    assert "TITLE (as it stood at the as-of time): Only title" in pr_sec
+
+
+def test_text_that_cannot_be_recovered_stays_current_and_says_so(tmp_path):
+    edits = _edits_page((ts(30), "BODY NOW"), (ts(8), None))
+    gh = fake_gh(tmp_path, _pr(title="Title now", body="BODY NOW"), check_runs=GREEN,
+                 compare=DIFF, body_edits=edits)
+    _, res, prompt = _go(tmp_path, verdict(evidence=["E1"]), gh)
+    f = res["facts"]
+    assert f["as_of_body_source"] == "current" and f["as_of_title_source"] == "current"
+    assert "the history entry at %s has no text" % ts(8) in f["as_of_text_error"]
+    assert "gh api graphql failed" in f["as_of_text_error"]
+    pr_sec = _pr_sec(prompt)
+    assert ("BODY (current text; it may be newer than the as-of time):\nBODY NOW"
+            in pr_sec)
+    assert "TITLE (current text; it may be newer than the as-of time): Title now" in pr_sec
+
+
+def test_text_history_is_read_from_an_enterprise_host(tmp_path):
+    url = "https://ghe.example.com/example/app/pull/7"
+    gh = fake_gh(tmp_path, _pr(url=url), check_runs=GREEN, compare=DIFF,
+                 body_edits=_edits_page(), renames=_renames_page())
+    out = tmp_path / "r.json"
+    run_ready(["--transcript", _session(tmp_path), "--pr", url, "--as-of", AS_OF,
+               "--judge-cmd", judge_cmd(tmp_path, verdict(evidence=["E1"])),
+               "--out", out], tmp_path / "data", gh)
+    graphql = [l for l in _gh_log(tmp_path).splitlines() if l.startswith("api graphql")]
+    assert len(graphql) == 2 and all(l.endswith("--hostname ghe.example.com")
+                                     for l in graphql)
+    assert json.loads(out.read_text())["facts"]["as_of_body_source"] == "unedited"
+
+
+def test_without_as_of_the_text_history_is_not_read(tmp_path):
+    gh = fake_gh(tmp_path, _pr(), diff=DIFF, body_edits=_edits_page((ts(8), "OLD")))
+    out = tmp_path / "r.json"
+    run_ready(["--transcript", _session(tmp_path), "--pr", PR, "--judge-cmd",
+               judge_cmd(tmp_path, verdict(evidence=["E1"])), "--out", out],
+              tmp_path / "data", gh)
+    assert "graphql" not in _gh_log(tmp_path)
+    assert "as_of_body_source" not in json.loads(out.read_text())["facts"]

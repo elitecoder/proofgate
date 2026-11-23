@@ -113,8 +113,9 @@ files.
 
 To judge a pull request as it stood at a past moment, such as when you replay an old
 session, pass `--as-of <ISO 8601 time>` with `--pr`. The check reads the PR's commits,
-reviews, comments, check runs, and diff as of that time through `gh`, and treats the
-merge state as unknown. See the
+reviews, comments, check runs, diff, body, and title as of that time through `gh`,
+and treats the merge state as unknown. When the body or title at that time can't be
+recovered, the check uses today's text and says so in the facts and the prompt. See the
 [ready check](architecture.md#ready-check) for what it checks, including the
 `analysis` kind, which paths count as production files, and how it shows the judge
 the change itself.

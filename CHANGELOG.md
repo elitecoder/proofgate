@@ -48,6 +48,12 @@ All notable changes to proofgate are documented here. Format follows
     characters.
   - The judge marks a claim unverified only when no evidence item shows it, and when
     the record was cut, it says so instead of saying the thing didn't happen.
+- `pg-ready --as-of` reads the PR body and title as they stood at that time, from
+  the PR's edit history and rename events, instead of today's text. The facts
+  record where each came from (`as_of_body_source`, `as_of_title_source`). When the
+  text can't be recovered, the check keeps today's text, says why in
+  `as_of_text_error`, and tells the judge to mark a claim about later work
+  unverified, never contradicted.
 - `pg-ready --gaps-block` prints a Gaps block with a stable id per gap, ready to paste
   into the PR. Nothing writes to a PR for you.
 - **`pg-gaps`, so gaps stop getting lost.** It reads Gaps blocks back from merged PRs:

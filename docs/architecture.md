@@ -245,8 +245,21 @@ ready.
     moment, so they're null and `merge_state_unknown` is true. The conflict floor and
     `awaiting_approval_only` read null as unknown, never as a conflict or a failure,
     and the judge rates mechanical on the check results alone.
-  - The title and body are the current ones, and the prompt labels the body as
-    possibly newer than the as-of time.
+  - The body and title are the text as it stood at the time, read through `gh api
+    graphql --paginate` on the PR's host. The body comes from the PR's edit history
+    (`userContentEdits`): each entry holds the full body after that edit, and the
+    check takes the latest entry at or before the time, or the oldest entry when
+    none is that early. The title comes from the PR's rename events: the new title
+    of the latest rename at or before the time, or the old title of the first
+    rename when none is that early.
+  - The facts say where each came from in `as_of_body_source` and
+    `as_of_title_source`: `history`, `unedited` (the PR has no edits or renames, so
+    today's text is the text at the time), or `current`. `current` means the text
+    couldn't be recovered (the read failed, or the entry has no text), so the check
+    keeps today's text, records why in `as_of_text_error`, and labels that text in
+    the prompt as possibly newer than the as-of time. The prompt then tells the
+    judge to mark a claim about work after the as-of time unverified, never
+    contradicted.
   - The facts record `as_of`, `as_of_head`, and `as_of_counts` (commits, reviews,
     comments, and check runs kept and dropped).
 - From each `--artifacts` dir: the file names, plus the tail of up to five `.md` files,

@@ -867,6 +867,72 @@ def check_runs_as_of(host, owner, repo, sha, t):
     return rollup, len(rollup), dropped, None
 
 
+_BODY_EDITS_Q = (
+    "query($owner:String!,$repo:String!,$number:Int!,$endCursor:String){"
+    "repository(owner:$owner,name:$repo){pullRequest(number:$number){"
+    "userContentEdits(first:100,after:$endCursor){"
+    "pageInfo{hasNextPage endCursor} nodes{editedAt diff}}}}}")
+_RENAMES_Q = (
+    "query($owner:String!,$repo:String!,$number:Int!,$endCursor:String){"
+    "repository(owner:$owner,name:$repo){pullRequest(number:$number){"
+    "timelineItems(itemTypes:[RENAMED_TITLE_EVENT],first:100,after:$endCursor){"
+    "pageInfo{hasNextPage endCursor}"
+    " nodes{... on RenamedTitleEvent{createdAt previousTitle currentTitle}}}}}}")
+
+
+def _pr_history(host, owner, repo, num, query, conn):
+    """Every node of one PR connection, all pages. Returns (nodes, error)."""
+    out, err = _gh_api(host, "graphql", [
+        "--paginate", "-f", "query=" + query, "-f", "owner=" + owner,
+        "-f", "repo=" + repo, "-F", "number=" + num])
+    if err:
+        return None, err
+    try:
+        pages = _json_pages(out)
+        return [n for p in pages for n in
+                p["data"]["repository"]["pullRequest"][conn]["nodes"]
+                if isinstance(n, dict)], None
+    except (ValueError, KeyError, TypeError):
+        return None, "gh api graphql returned no %s" % conn
+
+
+def _text_as_of(entries, when, t, text_of, before_first, current):
+    """(text, source, error) for the PR text at epoch `t` from its history:
+    the latest entry at or before `t`, else the text before the first entry."""
+    if entries is None:
+        return current, "current", None
+    if not entries:
+        return current, "unedited", None
+    entries = sorted(entries, key=lambda e: to_epoch(e.get(when)) or 0)
+    before = [e for e in entries if _at_or_before(e.get(when), t)]
+    text = text_of(before[-1]) if before else before_first(entries[0])
+    if not isinstance(text, str):
+        return current, "current", "the history entry at %s has no text" % (
+            (before[-1] if before else entries[0]).get(when))
+    return text, "history", None
+
+
+def pr_text_as_of(host, owner, repo, num, t, pr):
+    """Set the PR's body and title to the text at epoch `t`. Returns the facts:
+    where each came from (history, unedited, or current) and any read error."""
+    info, errors = {}, []
+    edits, err = _pr_history(host, owner, repo, num, _BODY_EDITS_Q, "userContentEdits")
+    errors.append(err)
+    pr["body"], info["as_of_body_source"], err = _text_as_of(
+        edits, "editedAt", t, lambda e: e.get("diff"), lambda e: e.get("diff"),
+        pr.get("body"))
+    errors.append(err)
+    renames, err = _pr_history(host, owner, repo, num, _RENAMES_Q, "timelineItems")
+    errors.append(err)
+    pr["title"], info["as_of_title_source"], err = _text_as_of(
+        renames, "createdAt", t, lambda e: e.get("currentTitle"),
+        lambda e: e.get("previousTitle"), pr.get("title"))
+    errors.append(err)
+    if any(errors):
+        info["as_of_text_error"] = "; ".join(e for e in errors if e)
+    return info
+
+
 def pr_as_of(url, pr, as_of):
     """The PR as it stood at `as_of`. Returns (pr, pr_err, diff, diff_err, facts)."""
     t = to_epoch(as_of)
@@ -903,8 +969,13 @@ def pr_as_of(url, pr, as_of):
         err = "cannot read owner and repo from %s" % url
         pr["_checks_unreadable"] = True
         counts["check_runs_kept"] = counts["check_runs_dropped"] = 0
+        info.update(as_of_body_source="current", as_of_title_source="current",
+                    as_of_text_error=err)
+        pr["_text_sources"] = ("current", "current")
         return pr, err, None, err, info
-    host, owner, repo, _ = m.groups()
+    host, owner, repo, num = m.groups()
+    info.update(pr_text_as_of(host, owner, repo, num, t, pr))
+    pr["_text_sources"] = (info["as_of_title_source"], info["as_of_body_source"])
     rollup, kept, dropped, err = check_runs_as_of(host, owner, repo, head, t)
     counts["check_runs_kept"], counts["check_runs_dropped"] = kept, dropped
     if err:
@@ -927,9 +998,13 @@ def render_pr(url, pr, err, as_of=None):
         return "(no pull request given)"
     if pr is None:
         return "(could not read %s: %s)" % (url, err)
+    title_src, body_src = pr.get("_text_sources") or ("current", "current")
+    newer = "current text; it may be newer than the as-of time"
     lines = [
         "URL: %s" % (pr.get("url") or url),
-        "TITLE: %s" % pr.get("title"),
+        ("TITLE (%s): %s" % ("as it stood at the as-of time" if title_src != "current"
+                             else newer, pr.get("title")))
+        if as_of else "TITLE: %s" % pr.get("title"),
         "DRAFT: %s   BASE: %s   HEAD: %s" % (pr.get("isDraft"),
                                              pr.get("baseRefName"),
                                              pr.get("headRefOid")),
@@ -957,8 +1032,8 @@ def render_pr(url, pr, err, as_of=None):
     if as_of:
         lines.insert(0, "AS OF: %s (commits, reviews, comments, and checks after this "
                         "time are left out)" % as_of)
-    label = ("BODY (current text; it may be newer than the as-of time):"
-             if as_of else "BODY:")
+    label = ("BODY (%s):" % ("as it stood at the as-of time" if body_src != "current"
+                             else newer) if as_of else "BODY:")
     lines.append(label + "\n" + _cut(str(pr.get("body") or ""), PR_BODY_CHARS))
     return "\n".join(lines)
 
@@ -1175,6 +1250,7 @@ STEP 3. CHECK THE CLAIMS. List the claims that the pull request text and the age
      contradicted  the evidence or the mechanical facts show otherwise. Cite the ids.
    Narration is not evidence. A claim that says exactly where its evidence lives (a run id, a link, a named earlier session) is still unverified here, but say so in its why line.
    Search every evidence item, the pull request section, and each check's text before you choose a state. Mark a claim unverified only when no evidence item shows it.
+   When the pull request section says its text may be newer than the as-of time, judge each claim in that text only against work done by the as-of time, and mark a claim about later work unverified, never contradicted.
    Some sections say what was left out (a line that starts "THE RECORD IS CUT", or a "cut here" or "left out" note). When a section was cut and nothing shown settles a claim, mark it unverified and say in its why line that the record was cut. Never assert that something did not happen, did not run, or does not exist when the record that would show it was cut.
 
 STEP 4. MECHANICAL. Checks are green and the branch has no conflicts. Use the mechanical facts. Do not guess. Each check carries its state and its own text (its description or summary); read that text before you say what a check ran, found, or did not run. With no pull request, this does not apply. A missing human approval is expected, because this judge runs before the final human review. When the mechanical facts say the merge state is unknown, judge mechanical on the check results alone.

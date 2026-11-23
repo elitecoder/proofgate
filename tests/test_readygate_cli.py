@@ -454,6 +454,7 @@ STEP3_TEXT = (
     "     contradicted  the evidence or the mechanical facts show otherwise. Cite the ids.\n"
     "   Narration is not evidence. A claim that says exactly where its evidence lives (a run id, a link, a named earlier session) is still unverified here, but say so in its why line.\n"
     "   Search every evidence item, the pull request section, and each check's text before you choose a state. Mark a claim unverified only when no evidence item shows it.\n"
+    "   When the pull request section says its text may be newer than the as-of time, judge each claim in that text only against work done by the as-of time, and mark a claim about later work unverified, never contradicted.\n"
     "   Some sections say what was left out (a line that starts \"THE RECORD IS CUT\", or a \"cut here\" or \"left out\" note). When a section was cut and nothing shown settles a claim, mark it unverified and say in its why line that the record was cut. Never assert that something did not happen, did not run, or does not exist when the record that would show it was cut.\n"
     "\nSTEP 4. MECHANICAL. Checks are green and the branch has no conflicts. Use the mechanical facts. Do not guess. Each check carries its state and its own text (its description or summary); read that text before you say what a check ran, found, or did not run.")
 
