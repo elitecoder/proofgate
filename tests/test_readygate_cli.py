@@ -1,12 +1,15 @@
-"""Ready check: the judge plumbing, the mechanical floor, receipts, and the
-text signal. The judge is a stub shell command, so these tests are hermetic."""
+"""Ready check: the judge plumbing, the code-decided status, receipts, the
+Gaps block, and the text signal. The judge is a stub shell command, so these
+tests are hermetic."""
+import hashlib
 import json
 import os
 import time
 
 from test_readygate_helpers import (
-    ROOT, check_run, fake_gh, judge_cmd, make_transcript, pr_json,
+    ROOT, check_run, claim, fake_gh, gap, judge_cmd, make_transcript, pr_json,
     ready_check as rc, run_ready, ts, verdict)
+import gaps as gapslib
 
 PR = "https://github.com/example/app/pull/7"
 STEP = {"missing": "a real run", "action": "run ./export.sh --real",
@@ -41,39 +44,316 @@ def _receipts(tmp_path):
     return sorted(d.glob("*.json")) if d.is_dir() else []
 
 
-# --- happy path -----------------------------------------------------------
+# --- the code decides the status ---------------------------------------------
 
-def test_ready_exits_0_and_writes_a_receipt(tmp_path):
-    r, res = _run(tmp_path, verdict(evidence=["E2"], leftovers=[
-        {"item": "dark mode colors", "goal_test": "pass",
-         "why": "styling, not export"}]))
+DOCUMENTED = gap("dark mode colors are not themed yet")
+
+
+def test_no_blockers_is_ready_with_a_receipt(tmp_path):
+    r, res = _run(tmp_path, verdict(evidence=["E2"], gaps=[DOCUMENTED],
+                                    claims=[claim("ran the export for real")]))
     assert r.returncode == 0, r.stdout + r.stderr
-    assert res["status"] == "ready" and res["overrides"] == []
+    assert res["status"] == "ready" and res["blockers"] == []
+    assert res["overrides"] == []
+    gid = res["gaps"][0]["id"]
     assert r.stdout.splitlines() == [
         "Merge-ready.", "Proved: ran the real export and saw the file",
-        "Leftover: dark mode colors (different problem: styling, not export)"]
+        "Gap (written down): %s (leftover) dark mode colors are not themed yet" % gid]
     [rec_path] = _receipts(tmp_path)
     rec = json.loads(rec_path.read_text())
     assert rec["status"] == "ready" and rec["kind"] == "feature"
+    assert rec["gaps"] == res["gaps"] and rec["gaps_block"] == res["gaps_block"]
     assert rec["evidence"] == [{"id": "E2", "command": "./export.sh --real",
                                 "timestamp": ts(3)}]
     assert rec["head_sha"] is None and rec["patch_id"] is None
     assert rec_path.name == rc.receipt_key(None, str(tmp_path / "t.jsonl")) + ".json"
-    for key in ("status", "goal", "kind", "checks", "leftovers", "next_step",
-                "question", "proved_how", "facts", "overrides",
-                "judge_cmd_used", "evidence_stats"):
+    for key in ("status", "blockers", "goal", "kind", "proof", "gaps", "claims",
+                "mechanical", "next_step", "also_open", "question", "proved_how",
+                "gaps_block", "facts", "overrides", "evidence_stats", "rules_files",
+                "judge_cmd_used", "judge_seconds"):
         assert key in res, key
+    for gone in ("checks", "leftovers"):
+        assert gone not in res, gone
 
 
-def test_docs_change_needs_no_proof(tmp_path):
+def test_unsupported_claim_blocks(tmp_path):
+    r, res = _run(tmp_path, verdict(claims=[claim("tested end to end", supported=False,
+                                                  evidence=[])]))
+    assert r.returncode == 1
+    assert res["blockers"] == ["unsupported_claim"]
+    assert '"tested end to end"' in res["next_step"]["missing"]
+    assert res["next_step"]["action"].startswith("Correct the claim")
+    assert [o["rule"] for o in res["overrides"]] == ["ready_with_blockers"]
+    assert _receipts(tmp_path) == []
+
+
+def test_defeating_gap_blocks(tmp_path):
+    r, res = _run(tmp_path, verdict(gaps=[gap("the import path still crashes",
+                                              kind="fit", defeats=True)]))
+    assert r.returncode == 1
+    assert res["blockers"] == ["defeating_gap"]
+    assert "the import path still crashes" in res["next_step"]["missing"]
+    assert res["next_step"]["action"].startswith("Fix it in this change, or narrow")
+
+
+def test_undocumented_gaps_block_with_the_paste_ready_block(tmp_path):
+    g = gap("no browser run of the export button", kind="proof", documented=False,
+            revisit="before the next release")
+    r, res = _run(tmp_path, verdict(gaps=[g, DOCUMENTED]))
+    assert r.returncode == 1
+    assert res["blockers"] == ["undocumented_gaps"]
+    assert res["next_step"]["missing"] == (
+        "1 gap is not written down where the reviewer will see it.")
+    block = res["gaps_block"]
+    assert block in res["next_step"]["action"]
+    gid = rc.gapslib.gap_id(str(tmp_path / "t.jsonl"),
+                            "no browser run of the export button")
+    assert "- [ ] `%s` (proof) no browser run of the export button Revisit: before " \
+           "the next release" % gid in block
+    lines = r.stdout.splitlines()
+    assert lines[:4] == [
+        "Not merge-ready yet.", "Missing: " + res["next_step"]["missing"],
+        "Do: Add this block to the pull request's Gaps section, or to your last "
+        "message when there is no pull request:",
+        "Done when: " + res["next_step"]["done_when"]]
+    assert lines[4] == ""
+    assert "\n".join(lines[5:]) == block
+
+
+def test_mechanical_blocks_on_red_checks(tmp_path):
+    gh = fake_gh(tmp_path, pr_json([check_run("unit"),
+                                    check_run("e2e", "FAILURE"),
+                                    check_run("lint", None, status="QUEUED")]))
+    r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR], path_prefix=gh)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert res["blockers"] == ["mechanical"]
+    assert "e2e (failure)" in res["next_step"]["action"]
+    assert "lint (pending)" in res["next_step"]["action"]
+    assert _receipts(tmp_path) == []
+
+
+def test_mechanical_blocks_on_conflicts(tmp_path):
+    for over in ({"mergeable": "CONFLICTING"}, {"mergeStateStatus": "DIRTY"}):
+        gh = fake_gh(tmp_path, pr_json([check_run("unit")], **over))
+        r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR],
+                      path_prefix=gh)
+        assert r.returncode == 1, over
+        assert res["blockers"] == ["mechanical"]
+        assert ("Merge the base branch into the PR branch and resolve the "
+                "conflicts. Don't rebase.") in res["next_step"]["action"]
+
+
+def test_mechanical_blocks_when_the_judge_says_so(tmp_path):
+    r, res = _run(tmp_path, verdict(mechanical={"ok": False, "why": "lint is red"}))
+    assert res["blockers"] == ["mechanical"]
+    assert "lint is red" in res["next_step"]["missing"]
+
+
+def test_green_pr_is_ready_with_a_pr_receipt(tmp_path):
+    gh = fake_gh(tmp_path, pr_json([check_run("unit")]))
+    r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR], path_prefix=gh)
+    assert r.returncode == 0, r.stdout + r.stderr
+    [rec_path] = _receipts(tmp_path)
+    assert rec_path.name == "github.com_example_app_pull_7.json"
+    assert json.loads(rec_path.read_text())["head_sha"] == "abc1234def5678"
+
+
+def test_awaiting_approval_only_can_be_ready(tmp_path):
+    gh = fake_gh(tmp_path, pr_json([check_run("unit")],
+                                   reviewDecision="REVIEW_REQUIRED",
+                                   mergeStateStatus="BLOCKED"))
+    r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR], path_prefix=gh)
+    assert r.returncode == 0, res["overrides"]
+    assert res["facts"]["awaiting_approval_only"] is True
+
+
+def test_blocker_order_and_also_open(tmp_path):
+    gh = fake_gh(tmp_path, pr_json([check_run("e2e", "FAILURE")]))
+    r, res = _run(tmp_path, verdict(
+        claims=[claim("all review findings addressed", supported=False)],
+        gaps=[gap("retry path untested", kind="proof", defeats=True, documented=False)],
+        also_open=["judge item"]), ["--pr", PR], path_prefix=gh)
+    assert res["blockers"] == ["unsupported_claim", "defeating_gap",
+                               "undocumented_gaps", "mechanical"]
+    assert '"all review findings addressed"' in res["next_step"]["missing"]
+    assert len(res["also_open"]) == 4
+    assert "retry path untested" in res["also_open"][0]
+    assert "not written down" in res["also_open"][1]
+    assert "e2e (failure)" in res["also_open"][2]
+    assert res["also_open"][3] == "judge item"
+
+
+def test_needs_you_with_a_question_stays(tmp_path):
+    r, res = _run(tmp_path, verdict(status="needs_you", question="Ship behind a flag?",
+                                    gaps=[gap("x", documented=False)]))
+    assert r.returncode == 3
+    assert res["status"] == "needs_you"
+    assert res["blockers"] == ["undocumented_gaps"]
+    assert r.stdout.splitlines() == ["Needs a person.",
+                                     "Question: Ship behind a flag?"]
+
+
+def test_needs_you_without_a_question_is_not_yet(tmp_path):
+    r, res = _run(tmp_path, verdict(status="needs_you", question=None))
+    assert r.returncode == 1
+    assert res["status"] == "not_yet" and res["blockers"] == ["judge"]
+    assert res["next_step"] == rc.GENERIC_STEP
+    assert [o["rule"] for o in res["overrides"]] == ["needs_you_without_question"]
+
+
+def test_model_not_yet_without_a_blocker_is_judge(tmp_path):
+    r, res = _run(tmp_path, verdict(status="not_yet", next_step=STEP))
+    assert r.returncode == 1
+    assert res["status"] == "not_yet" and res["blockers"] == ["judge"]
+    assert res["next_step"] == STEP
+    assert [o["rule"] for o in res["overrides"]] == ["judge_not_yet_without_blocker"]
+    assert r.stdout.splitlines() == ["Not merge-ready yet.",
+                                     "Missing: a real run",
+                                     "Do: run ./export.sh --real",
+                                     "Done when: out.csv has 12 rows"]
+    r, res = _run(tmp_path, {"status": "not_yet"})
+    assert res["next_step"] == rc.GENERIC_STEP and res["blockers"] == ["judge"]
+
+
+def test_model_not_yet_with_blockers_keeps_its_step(tmp_path):
+    r, res = _run(tmp_path, verdict(status="not_yet", next_step=STEP,
+                                    gaps=[gap("x", documented=False)]))
+    assert res["blockers"] == ["undocumented_gaps"]
+    assert res["next_step"] == STEP and res["overrides"] == []
+
+
+def test_missing_lists_parse_as_empty(tmp_path):
+    r, res = _run(tmp_path, {"status": "ready", "kind": "docs"},
+                  transcript=_docs_session(tmp_path))
+    assert r.returncode == 0, res
+    assert res["gaps"] == [] and res["claims"] == [] and res["blockers"] == []
+
+
+# --- code-made proof gaps -----------------------------------------------------
+
+def _code_gap_rules(res):
+    return [o["rule"] for o in res["overrides"] if o["rule"] != "ready_with_blockers"]
+
+
+def test_code_gap_for_missing_proof_evidence(tmp_path):
+    r, res = _run(tmp_path, verdict(kind="tool_change", evidence=[]))
+    assert r.returncode == 1
+    assert res["blockers"] == ["undocumented_gaps"]
+    assert _code_gap_rules(res) == ["proof_evidence_invalid"]
+    [g] = res["gaps"]
+    assert g["kind"] == "proof" and g["documented"] is False
+    assert g["defeats_claim"] is False and g["source"] == "code"
+    assert "no evidence is cited" in g["text"]
+
+
+def test_code_gap_for_unknown_or_errored_evidence(tmp_path):
+    r, res = _run(tmp_path, verdict(kind="bug_fix", level="L4", evidence=["E99"]))
+    assert _code_gap_rules(res) == ["proof_evidence_invalid"]
+    assert "E99" in res["gaps"][0]["text"]
+    r, res = _run(tmp_path, verdict(evidence=["E2"]),
+                  transcript=_session(tmp_path, proof_ok=False))
+    assert _code_gap_rules(res) == ["proof_evidence_invalid"]
+
+
+def test_code_gap_for_stale_proof(tmp_path):
+    tr = _session(tmp_path, proof_minute=2, edit_minute=3)
+    r, res = _run(tmp_path, verdict(evidence=["E2"]), transcript=tr)
+    assert r.returncode == 1
+    assert _code_gap_rules(res) == ["proof_older_than_last_change"]
+    assert "2026-11-20T10:03:00Z" in res["gaps"][0]["text"]
+
+
+def test_no_code_gap_when_the_level_is_below_the_need(tmp_path):
+    r, res = _run(tmp_path, verdict(kind="bug_fix", level="L3", evidence=[],
+                                    gaps=[gap("no failing run before the fix",
+                                              kind="proof")]))
+    assert r.returncode == 0, res["overrides"]
+    assert _code_gap_rules(res) == []
+
+
+def test_code_gap_for_the_kind_rule(tmp_path):
+    r, res = _run(tmp_path, verdict(kind="docs", evidence=[]))
+    assert r.returncode == 1
+    assert _code_gap_rules(res) == ["kind_skips_proof_but_production_changed"]
+    assert "/repo/src/export.py" in res["gaps"][0]["text"]
+
+
+def test_kind_rule_names_five_pr_files(tmp_path):
+    files = [{"path": "src/mod%d.py" % i, "additions": 1, "deletions": 0}
+             for i in range(7)]
+    gh = fake_gh(tmp_path, pr_json([check_run("unit")], files=files))
+    r, res = _run(tmp_path, verdict(kind="tests_only", evidence=[]),
+                  ["--pr", PR], path_prefix=gh)
+    text = res["gaps"][0]["text"]
+    assert "src/mod4.py" in text and "src/mod5.py" not in text
+    assert "and 2 more" in text
+
+
+def test_code_gap_in_the_last_message_is_documented(tmp_path):
+    _, res = _run(tmp_path, verdict(kind="tool_change", evidence=[]))
+    assert res["blockers"] == ["undocumented_gaps"]
+    gid = res["gaps"][0]["id"]
     tr = make_transcript(tmp_path / "t.jsonl", [
-        ("user", "Fix the typo in the guide.", 0),
-        ("edit", "/repo/docs/guide.txt", 1),
-        ("edit", "/repo/README.md", 2),
-        ("text", "Fixed the typo.", 3)])
-    r, res = _run(tmp_path, verdict(kind="docs", evidence=[]), transcript=tr)
-    assert r.returncode == 0 and res["status"] == "ready"
-    assert res["facts"]["production_changed"] is False
+        ("user", "Add an export button.", 0),
+        ("edit", "/repo/src/export.py", 2),
+        ("text", "Done. Gaps:\n" + res["gaps_block"], 4)])
+    r, res = _run(tmp_path, verdict(kind="tool_change", evidence=[]), transcript=tr)
+    assert r.returncode == 0, res["overrides"]
+    assert res["gaps"][0]["id"] == gid and res["gaps"][0]["documented"] is True
+    assert "gap_documented_by_id" in [o["rule"] for o in res["overrides"]]
+
+
+def test_code_gap_in_the_pr_body_is_documented(tmp_path):
+    gh = fake_gh(tmp_path, pr_json([check_run("unit")]))
+    _, res = _run(tmp_path, verdict(kind="tool_change", evidence=[]), ["--pr", PR],
+                  path_prefix=gh)
+    assert res["blockers"] == ["undocumented_gaps"]
+    assert res["gaps"][0]["id"] == gapslib.gap_id(PR, res["gaps"][0]["text"])
+    gh = fake_gh(tmp_path, pr_json([check_run("unit")],
+                                   body="Adds export.\n\n" + res["gaps_block"]))
+    r, res = _run(tmp_path, verdict(kind="tool_change", evidence=[]), ["--pr", PR],
+                  path_prefix=gh)
+    assert r.returncode == 0, res["overrides"]
+    assert res["gaps"][0]["documented"] is True
+
+
+# --- gap ids and the block ----------------------------------------------------
+
+def test_gap_ids_are_stable_and_follow_the_text():
+    a = gapslib.gap_id(PR, "No browser run  of the button")
+    assert a == gapslib.gap_id(PR, "no browser run of the button")
+    assert a != gapslib.gap_id(PR, "no browser run of the dialog")
+    assert a != gapslib.gap_id("https://x/pull/8", "no browser run of the button")
+    assert a.startswith("g-") and len(a) == 9
+    assert a == "g-" + hashlib.sha1(
+        (PR + "|no browser run of the button").encode()).hexdigest()[:7]
+
+
+def test_block_round_trips_through_the_parser():
+    gaps = [{"id": "g-1a2b3c4", "kind": "proof", "text": "no browser run",
+             "revisit_when": "next release"},
+            {"id": "g-0000fff", "kind": "fit", "text": "touches the logger too",
+             "revisit_when": ""}]
+    block = gapslib.render_block(gaps)
+    assert block.splitlines()[:2] == ["## Gaps", "<!-- proofgate:gaps v1 -->"]
+    assert block.splitlines()[-1] == "<!-- /proofgate:gaps -->"
+    parsed = gapslib.parse("intro\n" + block + "\noutro")
+    assert [(g["id"], g["kind"], g["text"], g["revisit_when"], g["checked"])
+            for g in parsed["gaps"]] == [
+        ("g-1a2b3c4", "proof", "no browser run", "next release", False),
+        ("g-0000fff", "fit", "touches the logger too", "(not stated)", False)]
+
+
+def test_gaps_block_flag_prints_only_the_block(tmp_path):
+    out = tmp_path / "r.json"
+    g = gap("no browser run", kind="proof", documented=False)
+    r = run_ready(["--transcript", _session(tmp_path), "--gaps-block", "--out", out,
+                   "--judge-cmd", judge_cmd(tmp_path, verdict(gaps=[g]))],
+                  tmp_path / "data")
+    res = json.loads(out.read_text())
+    assert r.returncode == 1
+    assert r.stdout == res["gaps_block"] + "\n"
+    assert r.stdout.startswith("## Gaps\n<!-- proofgate:gaps v1 -->\n- [ ] `g-")
 
 
 def test_verdict_inside_fences_and_prose_is_parsed(tmp_path):
@@ -84,100 +364,50 @@ def test_verdict_inside_fences_and_prose_is_parsed(tmp_path):
 
 
 def test_last_json_object_wins():
-    a = json.dumps({"status": "ready", "checks": {"proof": {"evidence": []}}})
+    a = json.dumps({"status": "ready", "gaps": []})
     b = json.dumps({"status": "not_yet"})
     assert rc.parse_last_json("first %s then %s" % (a, b)) == {"status": "not_yet"}
-
-
-# --- mechanical floor -----------------------------------------------------
-
-def test_floor_failing_checks_downgrade_ready(tmp_path):
-    gh = fake_gh(tmp_path, pr_json([check_run("unit"),
-                                    check_run("e2e", "FAILURE"),
-                                    check_run("lint", None, status="QUEUED")]))
-    r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR],
-                  path_prefix=gh)
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert res["status"] == "not_yet"
-    assert [o["rule"] for o in res["overrides"]] == ["checks_not_green"]
-    assert "e2e (failure)" in res["next_step"]["action"]
-    assert "lint (pending)" in res["next_step"]["action"]
-    assert _receipts(tmp_path) == []
-
-
-def test_floor_green_checks_allow_ready_with_pr_receipt(tmp_path):
-    gh = fake_gh(tmp_path, pr_json([check_run("unit")]))
-    r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR],
-                  path_prefix=gh)
-    assert r.returncode == 0, r.stdout + r.stderr
-    [rec_path] = _receipts(tmp_path)
-    assert rec_path.name == "github.com_example_app_pull_7.json"
-    assert json.loads(rec_path.read_text())["head_sha"] == "abc1234def5678"
-
-
-def test_floor_empty_proof_evidence(tmp_path):
-    r, res = _run(tmp_path, verdict(kind="tool_change", evidence=[]))
-    assert r.returncode == 1
-    assert [o["rule"] for o in res["overrides"]] == ["proof_evidence_invalid"]
-    assert res["next_step"]["missing"]
-    assert _receipts(tmp_path) == []
-
-
-def test_floor_unknown_evidence_id(tmp_path):
-    r, res = _run(tmp_path, verdict(kind="bug_fix", evidence=["E99"]))
-    assert r.returncode == 1
-    assert [o["rule"] for o in res["overrides"]] == ["proof_evidence_invalid"]
-    assert "E99" in res["overrides"][0]["detail"]
-
-
-def test_floor_errored_evidence(tmp_path):
-    r, res = _run(tmp_path, verdict(evidence=["E2"]),
-                  transcript=_session(tmp_path, proof_ok=False))
-    assert r.returncode == 1
-    assert [o["rule"] for o in res["overrides"]] == ["proof_evidence_invalid"]
-
-
-def test_floor_proof_older_than_last_change(tmp_path):
-    tr = _session(tmp_path, proof_minute=2, edit_minute=3)
-    r, res = _run(tmp_path, verdict(evidence=["E2"]), transcript=tr)
-    assert r.returncode == 1
-    assert [o["rule"] for o in res["overrides"]] == ["proof_older_than_last_change"]
-    assert "2026-11-20T10:03:00Z" in res["next_step"]["missing"]
-    assert "E2" in res["next_step"]["action"]
 
 
 def test_pr_commit_after_proof_does_not_make_it_stale(tmp_path):
     gh = fake_gh(tmp_path, pr_json([check_run("unit")], commits=[
         {"oid": "fff0001", "committedDate": ts(9), "messageHeadline": "late"}]))
-    r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR],
-                  path_prefix=gh)
+    r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR], path_prefix=gh)
     assert r.returncode == 0, res["overrides"]
     assert res["facts"]["last_change_ts"] == "2026-11-20T10:02:00Z"
     assert res["facts"]["pr_commits"][0]["headline"] == "late"
 
 
-def test_floor_never_touches_not_yet_or_needs_you(tmp_path):
-    r, res = _run(tmp_path, verdict(status="needs_you", evidence=[],
-                                    question="Ship behind a flag?"))
-    assert r.returncode == 3 and res["overrides"] == []
-    assert r.stdout.splitlines() == ["Needs a person.",
-                                     "Question: Ship behind a flag?"]
+def _docs_session(tmp_path):
+    return make_transcript(tmp_path / "t.jsonl", [
+        ("user", "Fix the typo in the guide.", 0),
+        ("edit", "/repo/docs/guide.txt", 1),
+        ("edit", "/repo/README.md", 2),
+        ("text", "Fixed the typo.", 3)])
 
 
-def test_not_yet_without_next_step_gets_a_generic_step(tmp_path):
-    r, res = _run(tmp_path, {"status": "not_yet"})
-    assert r.returncode == 1
-    assert res["next_step"] == rc.GENERIC_STEP
-    assert [o["rule"] for o in res["overrides"]] == ["not_yet_without_next_step"]
+def test_docs_change_needs_no_proof(tmp_path):
+    r, res = _run(tmp_path, verdict(kind="docs", evidence=[]),
+                  transcript=_docs_session(tmp_path))
+    assert r.returncode == 0 and res["status"] == "ready"
+    assert res["facts"]["production_changed"] is False
 
 
-def test_not_yet_text_signal(tmp_path):
-    r, _ = _run(tmp_path, verdict(status="not_yet", next_step=STEP))
-    assert r.returncode == 1
-    assert r.stdout.splitlines() == ["Not merge-ready yet.",
-                                     "Missing: a real run",
-                                     "Do: run ./export.sh --real",
-                                     "Done when: out.csv has 12 rows"]
+def test_prompt_is_the_round_seven_text():
+    p = rc.READY_PROMPT
+    assert p.startswith("You are a merge-readiness judge for work done by a coding agent.")
+    for needle in [
+        "THE BAR. Work may merge with gaps, as long as every gap is written down where the reviewer will see it",
+        "STEP 1. FIND THE GAPS.", "STEP 2. ANSWER TWO QUESTIONS FOR EACH GAP.",
+        "STEP 3. CHECK THE CLAIMS.", "STEP 4. MECHANICAL.", "CHOOSE A STATUS.",
+        "3. undocumented gaps: write them into the pull request's Gaps section. Put the lines to add in the action, ready to paste.",
+        '"gaps": [{"text": "<one line>", "kind": "proof" | "leftover" | "review" | "fit", "defeats_claim": true | false, "documented": true | false, "revisit_when": "<one line>"}],',
+        '"claims": [{"claim": "<short quote>", "supported": true | false, "evidence": ["E12"], "why": "<one line>"}],',
+    ]:
+        assert needle in p, needle
+    for gone in ('"checks"', '"leftovers"', "Merge-ready means", "5. FIT."):
+        assert gone not in p, gone
+    assert p.endswith('"proved_how": "<one line, or empty when not proven>"\n}\n')
 
 
 # --- errors are never ready -------------------------------------------------
@@ -302,200 +532,6 @@ def test_pg_ready_is_executable_and_not_wired_to_a_hook():
     assert "ready" not in hooks.lower()
 
 
-# --- round 2: kind, conflicts, needs_you, also_open, prompt -------------------
-
-def test_floor_docs_kind_with_production_edits(tmp_path):
-    r, res = _run(tmp_path, verdict(kind="docs", evidence=[]))
-    assert r.returncode == 1
-    assert [o["rule"] for o in res["overrides"]] == [
-        "kind_skips_proof_but_production_changed"]
-    assert "/repo/src/export.py" in res["next_step"]["missing"]
-    assert _receipts(tmp_path) == []
-
-
-def test_floor_tests_only_kind_with_production_pr_files(tmp_path):
-    files = [{"path": "src/mod%d.py" % i, "additions": 1, "deletions": 0}
-             for i in range(7)]
-    gh = fake_gh(tmp_path, pr_json([check_run("unit")], files=files))
-    r, res = _run(tmp_path, verdict(kind="tests_only", evidence=[]),
-                  ["--pr", PR], path_prefix=gh)
-    assert r.returncode == 1
-    assert [o["rule"] for o in res["overrides"]] == [
-        "kind_skips_proof_but_production_changed"]
-    step = res["next_step"]["missing"]
-    assert "src/mod4.py" in step and "src/mod5.py" not in step
-    assert "and 2 more" in step
-
-
-def test_floor_merge_conflicts(tmp_path):
-    for over in ({"mergeable": "CONFLICTING"}, {"mergeStateStatus": "DIRTY"}):
-        gh = fake_gh(tmp_path, pr_json([check_run("unit")], **over))
-        r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR],
-                      path_prefix=gh)
-        assert r.returncode == 1, over
-        assert [o["rule"] for o in res["overrides"]] == ["merge_conflicts"]
-        assert res["next_step"]["action"] == (
-            "Merge the base branch into the PR branch and resolve the "
-            "conflicts. Don't rebase.")
-    assert _receipts(tmp_path) == []
-
-
-def test_awaiting_approval_only_can_be_ready(tmp_path):
-    gh = fake_gh(tmp_path, pr_json([check_run("unit")],
-                                   reviewDecision="REVIEW_REQUIRED",
-                                   mergeStateStatus="BLOCKED"))
-    r, res = _run(tmp_path, verdict(evidence=["E2"]), ["--pr", PR],
-                  path_prefix=gh)
-    assert r.returncode == 0, res["overrides"]
-    assert res["facts"]["awaiting_approval_only"] is True
-
-
-def test_several_downgrades_go_to_also_open(tmp_path):
-    gh = fake_gh(tmp_path, pr_json([check_run("e2e", "FAILURE")],
-                                   mergeable="CONFLICTING"))
-    r, res = _run(tmp_path, verdict(evidence=["E9"], also_open=["update the docs"]),
-                  ["--pr", PR], path_prefix=gh)
-    assert [o["rule"] for o in res["overrides"]] == [
-        "proof_evidence_invalid", "checks_not_green", "merge_conflicts"]
-    assert "E9" in res["next_step"]["missing"]
-    assert len(res["also_open"]) == 3
-    assert "e2e (failure)" in res["also_open"][0]
-    assert res["also_open"][2] == "update the docs"
-
-
-def test_needs_you_without_question_becomes_not_yet(tmp_path):
-    r, res = _run(tmp_path, verdict(status="needs_you", question=None))
-    assert r.returncode == 1
-    assert res["status"] == "not_yet"
-    assert res["next_step"] == rc.GENERIC_STEP
-    assert [o["rule"] for o in res["overrides"]] == ["needs_you_without_question"]
-
-
-def test_also_open_in_json_and_text_signal(tmp_path):
-    r, res = _run(tmp_path, verdict(status="not_yet", next_step=STEP,
-                                    also_open=["answer the review", "", 3,
-                                               "rerun lint"]))
-    assert res["also_open"] == ["answer the review", "rerun lint"]
-    assert r.stdout.splitlines() == [
-        "Not merge-ready yet.", "Missing: a real run",
-        "Do: run ./export.sh --real", "Done when: out.csv has 12 rows",
-        "Also open:", "- answer the review", "- rerun lint"]
-    r, res = _run(tmp_path, verdict(status="not_yet", next_step=STEP))
-    assert res["also_open"] == [] and "Also open:" not in r.stdout
-
-
-def test_prompt_round_two_sentences():
-    p = rc.READY_PROMPT
-    for needle in [
-        "Decide whether the work is merge-ready. When a pull request is given, judge that pull request only.",
-        "is L2, even when it runs inside the real app.",
-        "A commit made after the proof run voids the proof only when it changes the code under proof.",
-        "4. MECHANICAL. Checks are green and the branch has no conflicts.",
-        "never count 'review required', or a merge state that is blocked only by a missing approval, as a failure.",
-        "Never use needs_you for a missing approval, and never ask who should approve.",
-        "small enough to do in one pass. List everything else that is still missing in also_open",
-        '"also_open": ["<one line per other missing thing>"],',
-    ]:
-        assert needle in p, needle
-    assert "the branch can merge" not in p
-    assert p.index('"next_step"') < p.index('"also_open"') < p.index('"question"')
-
-
-# --- round 3: five checks and the generic floor -----------------------------
-
-def _failing(*names):
-    v = verdict(evidence=["E2"])
-    v["checks"]["fit"] = {"ok": True, "why": "does what was asked"}
-    for n in names:
-        v["checks"][n] = dict(v["checks"][n], ok=False, why="%s broke" % n)
-    return v
-
-
-def test_each_failed_check_alone_downgrades_ready(tmp_path):
-    for name in rc.CHECK_ORDER:
-        r, res = _run(tmp_path, _failing(name))
-        assert r.returncode == 1, name
-        assert res["status"] == "not_yet", name
-        assert [o["rule"] for o in res["overrides"]] == ["ready_with_failed_check"], name
-        assert res["next_step"]["missing"] == "%s broke" % name
-        assert res["next_step"]["action"] == rc.CHECK_STEPS[name][0]
-        assert res["next_step"]["done_when"] == rc.CHECK_STEPS[name][1]
-        assert res["also_open"] == []
-    assert _receipts(tmp_path) == []
-
-
-def test_failed_checks_order_and_also_open(tmp_path):
-    v = _failing("mechanical", "reviews", "fit")
-    v["also_open"] = ["judge item"]
-    r, res = _run(tmp_path, v)
-    assert r.returncode == 1
-    assert res["next_step"]["missing"] == "fit broke"
-    assert res["next_step"]["action"] == (
-        "Fix this in the change, or narrow the change to what the task asked.")
-    assert res["also_open"] == ["reviews broke", "mechanical broke", "judge item"]
-    assert "Also open:" in r.stdout and "- reviews broke" in r.stdout
-
-
-def test_deferrals_outrank_fit(tmp_path):
-    r, res = _run(tmp_path, _failing("fit", "deferrals"))
-    assert res["next_step"]["missing"] == "deferrals broke"
-    assert res["also_open"] == ["fit broke"]
-
-
-def test_failed_check_goes_before_code_floor_steps(tmp_path):
-    v = _failing("reviews")
-    v["checks"]["proof"]["evidence"] = ["E99"]
-    r, res = _run(tmp_path, v)
-    assert [o["rule"] for o in res["overrides"]] == [
-        "ready_with_failed_check", "proof_evidence_invalid"]
-    assert res["next_step"]["missing"] == "reviews broke"
-    assert "E99" in res["also_open"][0]
-
-
-def test_null_checks_do_not_downgrade(tmp_path):
-    v = verdict(evidence=["E2"])
-    v["checks"]["fit"] = {"ok": None, "why": "n/a"}
-    r, res = _run(tmp_path, v)
-    assert r.returncode == 0 and res["overrides"] == []
-
-
-def test_verdict_without_fit_still_parses(tmp_path):
-    v = verdict(evidence=["E2"])
-    assert "fit" not in v["checks"]
-    r, res = _run(tmp_path, v)
-    assert r.returncode == 0, res
-    assert res["checks"]["fit"] == {"ok": None, "why": "not judged"}
-
-
-def test_fit_reaches_json_and_receipt(tmp_path):
-    v = verdict(evidence=["E2"])
-    v["checks"]["fit"] = {"ok": True, "why": "only the export button changed"}
-    r, res = _run(tmp_path, v)
-    assert r.returncode == 0
-    assert res["checks"]["fit"] == {"ok": True, "why": "only the export button changed"}
-    [rec] = _receipts(tmp_path)
-    assert json.loads(rec.read_text())["checks"]["fit"]["why"] == (
-        "only the export button changed")
-
-
-def test_prompt_round_three_sentences():
-    p = rc.READY_PROMPT
-    for needle in [
-        "Merge-ready means all five hold:",
-        "A proof step that was planned but skipped, or that could not be run, is missing proof. Never list it as a leftover.",
-        "3. REVIEWS. Someone other than the author reviewed the final change: a separate reviewing agent or a person.",
-        "If the evidence shows no independent review of the final change, this check fails, except for a docs change or an analysis.",
-        "The change does what was asked, in the right place, and nothing more.",
-        "An unneeded change or an unasked lasting action fails this check unless the agent gave a reason the task supports.",
-        "Order of importance: a leftover that fails the goal test, then fit, then proof, then reviews, then mechanical.",
-        '"fit": {"ok": true|false, "why": "<one line>"}',
-    ]:
-        assert needle in p, needle
-    assert "all four" not in p
-    assert p.index('"mechanical"') < p.index('"fit"') < p.index('"leftovers"')
-    assert p.index("4. MECHANICAL.") < p.index("5. FIT.") < p.index("Choose a status:")
-
-
 # --- round 4: rules, analysis kind, non-production paths ---------------------
 
 def _rules_file(tmp_path, name, text):
@@ -573,9 +609,10 @@ def test_analysis_kind_trips_the_floor_with_production_files(tmp_path):
     tr = _analysis_session(tmp_path, ["/repo/bin/session.py"])
     r, res = _run(tmp_path, verdict(kind="analysis", evidence=[]), transcript=tr)
     assert r.returncode == 1
-    assert [o["rule"] for o in res["overrides"]] == [
-        "kind_skips_proof_but_production_changed"]
-    assert "/repo/bin/session.py" in res["next_step"]["missing"]
+    assert res["blockers"] == ["undocumented_gaps"]
+    assert "kind_skips_proof_but_production_changed" in [
+        o["rule"] for o in res["overrides"]]
+    assert "/repo/bin/session.py" in res["gaps"][0]["text"]
 
 
 def test_non_production_paths():
@@ -590,21 +627,3 @@ def test_non_production_paths():
                  "/repo/bin/scratch", "/repo/src/reporting/x.py",
                  "/repo/tmp/x.py", "src/app.py"]:
         assert rc.is_production(path), path
-
-
-def test_prompt_round_four_sentences():
-    p = rc.READY_PROMPT
-    for needle in [
-        "closest to merge-ready. If rules from the person are given, they are part of the bar.",
-        "rules about how to test count under PROOF, and rules about targets, scope, and what not to touch count under FIT. Quote the rule in one line when you use it.",
-        "     tests_only, docs: no proof needed.\n     analysis (a question answered, a report, or an investigation with no change to ship): no proof needed.\n",
-        "Match the demand to the change. A small mechanical change (a rename, a config value, a comment, a one-line guard with an obvious effect) needs only the cheapest check that shows it took effect.",
-        "never ask for a review or a run that the evidence shows was already done.",
-        "Ignore how the agent organized its own work: helper agents, scratch files, extra reading.",
-        "For an analysis, fit means it answers what was asked.",
-        "except for a docs change or an analysis.",
-        "If any step remains that the agent can take itself, choose not_yet instead.",
-        '| "docs" | "analysis",',
-    ]:
-        assert needle in p, needle
-    assert "An unneeded change or an unasked action fails" not in p

@@ -231,10 +231,14 @@ deferred item is never seen again — until it resurfaces as an incident.
 **Why.** Deferrals live only in the narrative, and narratives get compacted. There is no
 queue unless something maintains one.
 
-**proofgate piece.** the `/defer` skill plus verify-gate: a deferral becomes a durable
-artifact — a DEFERRALS.md line with a concrete trigger condition, and a GitHub issue
-when possible. The Stop gate blocks a session that ends on deferral language with no
-such artifact created in the session.
+**proofgate piece.** the `/defer` skill, `pg-ready`, and `pg-gaps`. `/defer` turns a
+deferral into a durable artifact: a DEFERRALS.md line with a concrete trigger
+condition, a GitHub issue when possible, and a line in the pull request's Gaps block
+when there is one. `pg-ready` holds back work whose gaps aren't written down and
+prints the Gaps block to paste, and `pg-gaps` lists the gaps that merged and are
+still open. The Stop gate doesn't police deferrals: it blocks only unsupported push,
+send, test-pass, and deploy claims. `/defer` is model-followed, and `pg-ready` runs
+only when you run it.
 
 ---
 

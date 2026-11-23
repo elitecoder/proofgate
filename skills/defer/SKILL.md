@@ -7,7 +7,11 @@ description: The only sanctioned way to defer work. Use when a task is conscious
 
 Record the deferral in `$ARGUMENTS` as durable artifacts. Silent deferral is forbidden — if work is postponed, it goes through this skill or it does not get postponed.
 
-## 1. Demand a concrete trigger condition
+## 1. Check that the item can be deferred
+
+If the item means the change does not do what it says, do not defer it. Fix it, or narrow the claim.
+
+## 2. Demand a concrete trigger condition
 
 A deferral without a trigger is a euphemism for "never". Require one of:
 
@@ -18,7 +22,7 @@ A deferral without a trigger is a euphemism for "never". Require one of:
 
 If `$ARGUMENTS` lacks one, ask exactly: "What concrete condition makes this actionable? (date / event / threshold / dependency)" and stop. Do not write anything until you have it. Refuse vague triggers like "someday", "when there's time", "if needed".
 
-## 2. Append to DEFERRALS.md at repo root
+## 3. Append to DEFERRALS.md at repo root
 
 ```sh
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
@@ -31,7 +35,7 @@ Create `$REPO_ROOT/DEFERRALS.md` if absent with header `# Deferrals` and a blank
 - [ ] <YYYY-MM-DD> | <repo-name> | <item, one line> | trigger: <condition>
 ```
 
-## 3. Create a GitHub issue when possible
+## 4. Create a GitHub issue when possible
 
 If `gh repo view --json nameWithOwner` succeeds in `$REPO_ROOT`:
 
@@ -46,6 +50,10 @@ Logged in DEFERRALS.md on <YYYY-MM-DD>."
 
 If `gh` is missing or the repo has no remote, skip this step and say so — the file artifact alone is acceptable.
 
-## 4. Echo both artifacts
+## 5. Add the item to the pull request's Gaps block
+
+When the work has a pull request, add the item to its Gaps block in the format `pg-ready --gaps-block` prints.
+
+## 6. Echo both artifacts
 
 End with the exact DEFERRALS.md line appended and the issue URL (or "no GitHub issue: <reason>"). Both must be visible to the user — a deferral the user cannot see did not happen.

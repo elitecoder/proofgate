@@ -75,25 +75,36 @@ def make_transcript(path, items):
     return Path(path)
 
 
-def verdict(status="ready", kind="feature", evidence=("E2",), **over):
+def verdict(status="ready", kind="feature", evidence=("E2",), level="L3",
+            gaps=(), claims=(), mechanical=None, **over):
+    """A judge reply in the shape the prompt asks for."""
     v = {
         "status": status,
         "goal": "the export button saves a file",
         "kind": kind,
-        "checks": {
-            "proof": {"ok": True, "level": "L3", "evidence": list(evidence),
-                      "why": "ran the real command"},
-            "deferrals": {"ok": True, "why": "none"},
-            "reviews": {"ok": None, "why": "no PR"},
-            "mechanical": {"ok": None, "why": "no PR"},
-        },
-        "leftovers": [],
+        "proof": {"level": level, "evidence": list(evidence),
+                  "why": "ran the real command"},
+        "gaps": list(gaps),
+        "claims": list(claims),
+        "mechanical": mechanical or {"ok": None, "why": "no PR"},
         "next_step": None,
+        "also_open": [],
         "question": None,
         "proved_how": "ran the real export and saw the file",
     }
     v.update(over)
     return v
+
+
+def gap(text, kind="leftover", defeats=False, documented=True,
+        revisit="when the next release is cut"):
+    return {"text": text, "kind": kind, "defeats_claim": defeats,
+            "documented": documented, "revisit_when": revisit}
+
+
+def claim(text, supported=True, evidence=("E2",)):
+    return {"claim": text, "supported": supported, "evidence": list(evidence),
+            "why": "the run shows it" if supported else "nothing ran for it"}
 
 
 def judge_cmd(tmp_path, reply, capture=None):

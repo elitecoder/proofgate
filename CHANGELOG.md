@@ -10,32 +10,27 @@ All notable changes to proofgate are documented here. Format follows
 
 - **`pg-ready`, a standalone ready check.** It reads a session transcript, and
   optionally a PR, artifact directories, and your standing rules (`--rules`), and
-  asks a judge (opus by default) whether the work is merge-ready. If it isn't, you get the one next step, or the one question only a
-  person can answer. The judge rules on five checks: proof, deferrals, independent
-  review, mechanical state, and fit (the change does what was asked, on the right
-  target, and nothing more). Code collects the numbered evidence and the mechanical
-  facts (latest run of each check, merge state, approval state, last in-session
-  change), and a mechanical floor downgrades any `ready` verdict that fails one of
-  the judge's own checks, or has red or pending checks, merge conflicts, no real
-  proof, proof older than the last change, or a `docs`, `tests_only`, or `analysis`
-  label on a change that touches production files. Reports, notes, scratch files,
-  and temp files don't count as production files. A `ready`
-  verdict writes a receipt under `ledger/receipts/ready/`. Exit codes: `0` ready,
-  `1` not yet, `3` needs a person, `2` error. No hook runs it.
-- With `--pr`, the ready check judges that PR, not the session's first task. A
-  missing human approval is never a failure or a question for you, because the check
-  runs before that review. `next_step` is one small step, and everything else that's
-  still missing goes in `also_open`.
-- The ready check's demands match the change. A small mechanical change needs only
-  the cheapest check that shows it took effect, an analysis needs no proof or review,
-  and fit ignores how the agent organized its own work.
-- The judge reads the change itself (`gh pr diff`, or the session's edits when there's
-  no PR or `gh` fails), and facts computed over the whole transcript list every
-  independent review and successful real run, so the judge sees them even when the
-  evidence budget cut their text.
+  shows a judge (opus by default) the change itself, numbered evidence, and facts
+  computed in code. The bar: work may merge with gaps, as long as every gap is
+  written down where the reviewer will see it and no claim goes beyond the evidence.
+  The judge only reports gaps (proof, leftover, review, fit) and checks claims; code
+  decides the status from four blockers: an unsupported claim, a gap that defeats the
+  change's claim, an undocumented gap, or red checks and conflicts. Code adds its own
+  proof gaps when cited proof is missing, errored, or older than the last change, or
+  when a `docs`, `tests_only`, or `analysis` change touches production files. Exit
+  codes: `0` ready, `1` not yet, `3` needs a person, `2` error. A `ready` verdict
+  writes a receipt with its gaps under `ledger/receipts/ready/`. No hook runs it.
+- `pg-ready --gaps-block` prints a Gaps block with a stable id per gap, ready to paste
+  into the PR. Nothing writes to a PR for you.
+- **`pg-gaps`, so gaps stop getting lost.** It reads Gaps blocks back from merged PRs:
+  `list` shows open or closed gaps oldest first, `digest` counts open gaps by kind and
+  age, and `parse` reads a block from a file. A gap closes when its line is checked or
+  a later PR carries a close line for its id.
 - `--as-of <time>` judges a PR as it stood at a past moment: commits, reviews,
   comments, check runs, and the diff as of that time, with the merge state treated as
   unknown rather than as a conflict.
+- `/defer` refuses to defer an item that means the change doesn't do what it says,
+  and adds a deferred item to the PR's Gaps block when there's a PR.
 
 ## [0.3.2] - 2026-11-07
 

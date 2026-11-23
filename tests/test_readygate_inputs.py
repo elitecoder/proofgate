@@ -205,21 +205,20 @@ def test_proof_citing_a_seen_run_is_valid_even_when_not_shown():
              "real_runs_seen": [{"id": "E5", "when": ts(5), "command": "./run.sh",
                                  "after_last_change": True}]}
     v = rc.normalize_verdict(verdict(evidence=["E5"]))
-    assert rc.apply_floor(v, facts, {"E5": item}, shown_ids=set()) == []
-    assert v["status"] == "ready"
+    assert rc.code_gaps(v, facts, {"E5": item}, shown_ids=set()) == ([], [])
     facts["real_runs_seen"] = []
-    v = rc.normalize_verdict(verdict(evidence=["E5"]))
-    rules = [o["rule"] for o in rc.apply_floor(v, facts, {"E5": item}, set())]
-    assert rules == ["proof_evidence_invalid"]
+    gaps, overrides = rc.code_gaps(v, facts, {"E5": item}, set())
+    assert [o["rule"] for o in overrides] == ["proof_evidence_invalid"]
+    assert gaps[0]["documented"] is False and "E5" in gaps[0]["text"]
 
 
-def test_prompt_round_five_sentences():
+def test_prompt_points_at_the_whole_record_facts_and_the_change():
     p = rc.READY_PROMPT
     for needle in [
-        "5. FIT. Read THE CHANGE section: judge what was actually changed, not what the agent says it changed. The change does what was asked,",
-        "Use independent_reviews_seen in the mechanical facts: a review listed there happened, even if its text is not in the evidence.",
-        "real_runs_seen in the mechanical facts lists runs that happened, even if their output is not in the evidence. Ask for the output only when you cannot tell what a listed run proved.",
+        "fit. Read THE CHANGE section: judge what was actually changed, not what the agent says it changed.",
+        "independent_reviews_seen in the mechanical facts lists reviews that happened.",
+        "real_runs_seen in the mechanical facts lists runs that happened even if their output is not in the evidence.",
     ]:
         assert needle in p, needle
-    assert p.index("3. REVIEWS.") < p.index("independent_reviews_seen") < p.index("4. MECHANICAL.")
-    assert p.index("1. PROOF.") < p.index("real_runs_seen") < p.index("2. DEFERRALS.")
+    assert p.index("  review. ") < p.index("independent_reviews_seen") < p.index("  fit. ")
+    assert p.index("  proof. ") < p.index("real_runs_seen") < p.index("  leftover. ")

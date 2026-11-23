@@ -102,7 +102,7 @@ def test_checks_as_of_latest_run_and_in_progress_is_pending(tmp_path):
     assert res["facts"]["as_of_counts"]["check_runs_dropped"] == 1
     assert res["facts"]["checks_green"] is False
     assert r.returncode == 1
-    assert [o["rule"] for o in res["overrides"]] == ["checks_not_green"]
+    assert res["blockers"] == ["mechanical"]
     assert "e2e (pending)" in res["next_step"]["action"]
 
 
@@ -160,7 +160,8 @@ def test_live_pr_still_reports_known_merge_state(tmp_path):
               tmp_path / "data", gh)
     res = json.loads(out.read_text())
     assert res["facts"]["merge_state_unknown"] is False
-    assert "merge_conflicts" in [o["rule"] for o in res["overrides"]]
+    assert res["blockers"] == ["mechanical"]
+    assert "merge conflicts" in res["next_step"]["missing"]
 
 
 def test_no_commit_before_the_time_continues_without_pr_data(tmp_path):
@@ -208,4 +209,4 @@ def test_prompt_mechanical_unknown_sentence():
     s = ("When the mechanical facts say the merge state is unknown, judge "
          "mechanical on the check results alone.")
     assert s in p
-    assert p.index("4. MECHANICAL.") < p.index(s) < p.index("5. FIT.")
+    assert p.index("STEP 4. MECHANICAL.") < p.index(s) < p.index("CHOOSE A STATUS.")

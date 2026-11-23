@@ -76,7 +76,7 @@ $CLAUDE_PLUGIN_DATA/
 │   └── receipts/
 │       ├── <cwd-hash>.jsonl          # bin/prove + bin/prove-cov receipts, keyed by sha256(cwd)[:16]
 │       └── ready/
-│           └── <key>.json            # bin/pg-ready receipt, written only on a "ready" verdict
+│           └── <key>.json            # bin/pg-ready receipt (with its gaps), written only on "ready"
 └── state/
     ├── <session_id>.blocks           # stop-gate block counter (2-block loop cap)
     ├── notify-throttle-<session_id>.json
@@ -156,12 +156,14 @@ exact `pg-grant` invocation a human must run.
 
 `bin/pg-ready` (`scripts/ready-gate/ready_check.py`) answers a different question
 from the Stop gate: is this work merge-ready, and if not, what's the one next step?
-It's a standalone command. It isn't wired to any hook, and nothing runs it for you.
+A model finds the gaps and checks the claims; code decides the status. It's a
+standalone command. It isn't wired to any hook, and nothing runs it for you.
 
 ```
 pg-ready --transcript <session.jsonl> [--pr <PR URL>] [--repo-dir <git dir>]
          [--as-of <ISO 8601 time>] [--artifacts <dir> ...] [--rules <file> ...]
-         [--out <file.json>] [--json] [--judge-cmd "<cmd>"] [--max-chars N]
+         [--out <file.json>] [--json] [--gaps-block] [--judge-cmd "<cmd>"]
+         [--max-chars N]
 ```
 
 Exit codes: `0` ready, `1` not_yet, `3` needs_you, `2` error. An error is never
@@ -253,72 +255,113 @@ ready.
   `real_runs_after_last_change_count`. Their ids are the same `[E#]` ids the evidence
   uses.
 
-**The five checks.** The judge (default
+**The bar.** Work may merge with gaps, as long as every gap is written down where
+the reviewer will see it and nothing is claimed that the evidence doesn't support.
+The judge (default
 `claude -p --model opus --setting-sources '' --strict-mcp-config --no-session-persistence --disable-slash-commands --tools ''`,
-or `ready_judge_cmd` in `config.json`, or `--judge-cmd`; 240-second timeout) rules
-on five checks:
+or `ready_judge_cmd` in `config.json`, or `--judge-cmd`; 240-second timeout) only
+reports findings:
 
-- **Proof:** a level from L0 to L4, with the level each kind of change needs. A
-  proof step that was skipped or couldn't run is missing proof, never a leftover.
-  The demand matches the risk: a small mechanical change needs only the cheapest
-  check that shows it took effect, and the judge never asks again for a review or a
-  run the evidence already shows. An `analysis` (a question answered, a report, or an
-  investigation with nothing to ship) needs no proof.
-- **Deferrals:** each leftover gets the goal test: can the problem this change fixes
-  still happen?
-- **Reviews:** someone other than the author (a separate reviewing agent or a
-  person) reviewed the final change, and every finding is fixed or answered. Only a
-  docs change or an analysis passes without one.
-- **Mechanical:** checks are green and the branch has no conflicts.
-- **Fit:** the change does what was asked, on the right repository and base branch,
-  and nothing more. A change the task didn't need, or an unasked action with a lasting
-  effect outside the session (merging, closing, deleting, sending, filing), fails
-  unless the agent gave a reason the task supports. How the agent organized its own
-  work (helper agents, scratch files, extra reading) doesn't count. For an analysis,
-  fit means it answers what was asked.
+- `gaps`: everything a careful reviewer would want to know isn't done or isn't
+  proven, in four kinds: `proof` (a level from L0 to L4 against the level the kind of
+  change needs; a small mechanical change needs only the cheapest check that shows it
+  took effect), `leftover` (anything postponed, waived, or called out of scope),
+  `review` (no independent review of the final change, or an unanswered finding),
+  and `fit` (THE CHANGE does more or less than asked, the target is wrong, or an
+  unasked lasting action happened). Each gap says whether it `defeats_claim` (the
+  problem the change fixes can still happen, or the change doesn't do what its title
+  says), whether it's `documented` (in the PR text, or in the last message with no
+  PR), and when to look at it again.
+- `claims`: what the PR text and the last messages claim about testing, proof,
+  review, or completeness, each marked `supported` only by numbered evidence or
+  mechanical facts.
+- `proof` (level, cited evidence), `mechanical`, `kind`, `goal`, and a suggested
+  status, next step, or question.
 
-A verdict without a `fit` entry is still valid; the check reads it as not judged.
-The judge picks `ready`, `not_yet` with one next
-step small enough for one pass (everything else goes in `also_open`), or `needs_you`
-with one question. A reproduction that calls internal code instead of the user's
-gesture or command rates L2.
+**Code decides the status.** From those findings, code computes `blockers`, in this
+order:
 
-**Mechanical floor.** Code overrides the model. A `ready` verdict drops to `not_yet`,
-with a next step the code writes, when any of these holds:
+1. `unsupported_claim`: a claim with `supported: false`.
+2. `defeating_gap`: a gap with `defeats_claim: true`.
+3. `undocumented_gaps`: a gap with `documented: false`.
+4. `mechanical`: red, pending, or unreadable checks, merge conflicts (`mergeable` is
+   `CONFLICTING` or `mergeStateStatus` is `DIRTY`; null is unknown, never a
+   conflict), or `mechanical.ok: false`.
 
-- Any of the judge's own checks has `ok: false` (`ready_with_failed_check`). The
-  first failed check, in the order deferrals, fit, proof, reviews, mechanical,
-  becomes the next step: its `why` is what's missing, with a fixed action and done
-  line for that check. The other failed checks' `why` lines go to the front of
-  `also_open`.
-- The kind is `docs`, `tests_only`, or `analysis`, but `production_changed` is true. The next step
-  names up to five production files and asks for proof by use.
-- A `bug_fix`, `feature`, or `tool_change` cites no proof, an id that doesn't exist,
-  or a call that errored. An id listed in `real_runs_seen` counts as existing even
-  when the budget dropped it from the evidence text.
-- Every cited proof call ran before `last_change_ts`.
-- A PR was given and its checks aren't green.
-- The PR has conflicts (`mergeable` is `CONFLICTING` or `mergeStateStatus` is
-  `DIRTY`). The next step says to merge the base branch in and not to rebase.
+Code adds its own proof gaps (`kind: proof`, `documented: false`,
+`defeats_claim: false`), each recorded in `overrides`:
 
-Each downgrade is listed in `overrides`; the first one becomes the next step, and the
-rest go to the front of `also_open`. A verdict without a valid `status` is an error.
-A `not_yet` without a next step, or a `needs_you` without a question, becomes
-`not_yet` with a generic "show the proof" step.
+- The judge rates proof at or above the level the kind needs, but the cited
+  evidence is empty, unknown, errored, or older than `last_change_ts`. An id in
+  `real_runs_seen` counts as existing even when the budget dropped it.
+- The kind is `docs`, `tests_only`, or `analysis`, but `production_changed` is true.
+  The gap names up to five production files.
 
-**Output.** The result JSON (`status`, `goal`, `kind`, `checks`, `leftovers`,
-`next_step`, `also_open`, `question`, `proved_how`, `facts`, `overrides`,
-`judge_cmd_used`, `evidence_stats`) goes to `--out` and, with `--json`, to stdout.
-Without `--json`, you get a short text signal, such as `Not merge-ready yet.`
-followed by `Missing:`, `Do:`, and `Done when:` lines, then an `Also open:` list
-when other things are still missing.
+A gap whose id already appears in the PR body (or, with no PR, the last message)
+counts as documented. Then:
+
+- A `needs_you` with a question stays `needs_you`.
+- Otherwise the work is `ready` when `blockers` is empty and `not_yet` when it isn't.
+- When the judge said `ready` but blockers exist, code writes the next step for the
+  first blocker, puts the rest in `also_open`, and records `ready_with_blockers`.
+  For `undocumented_gaps`, the action carries the Gaps block, ready to paste.
+- When the judge said `not_yet` (or `needs_you` without a question) and code finds
+  no blocker, the status stays `not_yet` with `blockers: ["judge"]`.
+- A verdict without a valid `status` is an error.
+
+**The Gaps block.** Each gap gets an id: `g-` plus the first 7 hex characters of the
+SHA-1 of `<PR URL or transcript path>|<gap text, lowercased, whitespace collapsed>`.
+`gaps_block` lists every gap:
+
+```
+## Gaps
+<!-- proofgate:gaps v1 -->
+- [ ] `g-1a2b3c4` (proof) No browser run of the export button. Revisit: before the next release
+<!-- /proofgate:gaps -->
+```
+
+`pg-ready --gaps-block` prints only that block. No command writes to a PR; you or
+the agent paste the block into the PR's Gaps section.
+
+**Output.** The result JSON (`status`, `blockers`, `goal`, `kind`, `proof`, `gaps`
+with ids, `claims`, `mechanical`, `next_step`, `also_open`, `question`,
+`proved_how`, `gaps_block`, `facts`, `overrides`, `evidence_stats`, `rules_files`,
+`judge_cmd_used`, `judge_seconds`) goes to `--out` and, with `--json`, to stdout.
+Without `--json`, you get a short text signal: `Not merge-ready yet.` followed by
+`Missing:`, `Do:`, and `Done when:` lines, the Gaps block when the first blocker is
+`undocumented_gaps`, then an `Also open:` list. A ready signal lists each written-down
+gap.
 
 **Receipt.** Only on `ready`, the check writes
 `$CLAUDE_PLUGIN_DATA/ledger/receipts/ready/<key>.json`, where the key is the
 sanitized PR URL or, with no PR, a hash of the transcript path. It records the
-verdict and its five checks, each cited proof call (id, command, timestamp), the
-leftovers, the PR's
-head SHA, and, with `--repo-dir`, the stable `git patch-id` of the PR's diff.
+verdict, the proof, the claims, the gaps and the Gaps block, each cited proof call
+(id, command, timestamp), the PR's head SHA, and, with `--repo-dir`, the stable
+`git patch-id` of the PR's diff.
+
+### Tracking gaps with pg-gaps
+
+`bin/pg-gaps` (`scripts/ready-gate/gaps.py`) reads Gaps blocks back out of merged
+PRs, so a gap that merged doesn't get lost. A gap is closed when its own line is
+checked (`- [x]`), or when any merged PR carries a close line,
+``- [x] closes `g-1a2b3c4` `` with an optional ` from #12`. Gap lines count only
+inside a Gaps block; close lines count anywhere in the body.
+
+```
+pg-gaps list --repo <owner/name> [--state open|closed|all] [--limit N] [--json]
+pg-gaps digest --repo <owner/name> [--limit N] [--json]
+pg-gaps parse <file>
+```
+
+- `list` reads merged PRs with
+  `gh pr list --repo <r> --state merged --search "proofgate:gaps in:body"` (200 by
+  default) and prints each gap's id, age in days since merge, PR number, kind, text,
+  and revisit line, oldest first. `--state` defaults to `open`.
+- `digest` counts open gaps by kind and by age (under 7 days, 7 to 30, over 30), then
+  lists the 10 oldest.
+- `parse` prints the gaps and close lines in a file as JSON.
+
+Any `gh` failure prints a plain error and exits `2`.
 
 ## Gatekeeper: head parsing
 

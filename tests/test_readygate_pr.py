@@ -93,5 +93,6 @@ def test_gh_failure_never_lets_ready_through(tmp_path):
                   tmp_path / "data", gh)
     assert r.returncode == 1
     res = json.loads(out.read_text())
-    assert [o["rule"] for o in res["overrides"]] == ["checks_not_green"]
+    assert res["blockers"] == ["mechanical"]
+    assert [o["rule"] for o in res["overrides"]] == ["ready_with_blockers"]
     assert "gh pr view" in res["next_step"]["action"]

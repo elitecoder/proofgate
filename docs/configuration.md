@@ -91,7 +91,11 @@ and with neither set, the check uses the default shown above: opus with your
 normal sign-in and no settings, plugins, MCP servers, slash commands, or tools. The
 same `settings.json` sign-in caveat as the Stop gate applies. Unlike the Stop gate,
 the ready check never passes on a judge failure: an error, a timeout after 240
-seconds, or a reply with no valid JSON verdict exits `2`.
+seconds, or a reply with no valid JSON verdict exits `2`. The judge only reports gaps
+and claims; code decides the status, so a model that holds work back can't block it
+on its own. `--gaps-block` prints the Gaps block to paste into the pull request, and
+`pg-gaps` reads those blocks back from merged pull requests. Neither has a
+`config.json` key.
 
 To hold the check to your standing rules, such as which branch to target or how to
 test, keep them in plain-text files and pass each with `--rules <file>`. The judge

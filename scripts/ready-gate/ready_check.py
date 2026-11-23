@@ -23,6 +23,8 @@ from datetime import datetime, timezone
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "verify-gate"))
+sys.path.insert(0, _HERE)
+import gaps as gapslib  # noqa: E402
 import pg_common as pg  # noqa: E402
 from stop_gate import _clip, _result_text  # noqa: E402
 
@@ -887,62 +889,71 @@ def compute_facts(parsed, pr_url, pr, pr_err):
 
 # --- the judge ----------------------------------------------------------------
 
-READY_PROMPT = """You are a merge-readiness judge for work done by a coding agent. You did not write this work. You are given the task the agent was asked to do, numbered evidence of what actually ran ([E1], [E2], ...), the pull request if there is one, and mechanical facts. Decide whether the work is merge-ready. When a pull request is given, judge that pull request only. The session may have done other work; use it only where it bears on this pull request. The goal is the problem this pull request says it fixes. If it is not, name the ONE next step that moves it closest to merge-ready. If rules from the person are given, they are part of the bar. A change that breaks one of them is not merge-ready, and the check it belongs to fails: rules about how to test count under PROOF, and rules about targets, scope, and what not to touch count under FIT. Quote the rule in one line when you use it.
+READY_PROMPT = """You are a merge-readiness judge for work done by a coding agent. You did not write this work. You are given the pull request if there is one, rules from the person if any, the task, the change itself, mechanical facts, numbered evidence of what actually ran ([E1], [E2], ...), and the agent's last messages.
 
-Merge-ready means all five hold:
+When a pull request is given, judge that pull request only. The session may have done other work; use it only where it bears on this pull request. The goal is the problem this pull request says it fixes.
 
-1. PROOF. The change was shown to work the way its user would use it, on the final version of the change.
-   Proof levels:
-     L0 nothing ran
-     L1 unit tests or stand-ins (mocks, fakes, stubs) only
-     L2 an automated run on prepared state, or steps that call internal code directly
-     L3 the real app or real command driven with real input, and the outcome observed
-     L4 L3 done before the change (failing) and after it (passing) with the same steps
-   Required level by kind of change:
-     bug_fix: L4. The same reproduction must fail before and pass after, and it must reach the bug through the user's action.
-     feature: L3.
-     tool_change (a CLI, script, pipeline, prompt, or agent behavior): L3. The changed thing ran for real on a real input.
-     refactor: the existing behavior tests pass after the change, and nothing user-visible changed.
-     tests_only, docs: no proof needed.
-     analysis (a question answered, a report, or an investigation with no change to ship): no proof needed.
-   A reproduction that triggers the behavior by calling internal code (a service method, a transaction, a store action, a function) instead of the user's gesture or command is L2, even when it runs inside the real app. If the agent already tried the user's route and showed that no user action reaches the behavior, that is not proof: choose needs_you and ask whether the change is still wanted.
-   A commit made after the proof run voids the proof only when it changes the code under proof. A commit that records already-proven edits, or a merge from the base branch, does not.
-   A passing test suite is not proof by use. Evidence counts only if it appears in the numbered evidence with real output. Narration does not count. Cite the evidence ids that carry the proof. A proof step that was planned but skipped, or that could not be run, is missing proof. Never list it as a leftover.
-   Match the demand to the change. A small mechanical change (a rename, a config value, a comment, a one-line guard with an obvious effect) needs only the cheapest check that shows it took effect. Do not ask for more reviews, evaluations, or test runs than the risk of the change calls for, and never ask for a review or a run that the evidence shows was already done.
-   real_runs_seen in the mechanical facts lists runs that happened, even if their output is not in the evidence. Ask for the output only when you cannot tell what a listed run proved.
+THE BAR. Work may merge with gaps, as long as every gap is written down where the reviewer will see it, and nothing is claimed that the evidence does not support. Your job is to find every gap, check that each one is written down, and stop only what must be stopped. Do not hold work back for a gap that is written down and does not defeat the change's own claim.
 
-2. DEFERRALS. List every leftover the agent postponed, waived, called out of scope, called pre-existing, or left as a follow-up. Apply the goal test to each: after this change, can the problem this change says it fixes still happen (the same failure by another route, or a hole in the fix itself)? If yes, it must be fixed in this change. If no, it is a different problem and may stay as a leftover with one line that says why.
+If rules from the person are given, they are part of the bar. Work that breaks a rule has a gap; quote the rule in one line when you use it.
 
-3. REVIEWS. Someone other than the author reviewed the final change: a separate reviewing agent or a person. Every finding is fixed or answered with a reason. If the evidence shows no independent review of the final change, this check fails, except for a docs change or an analysis. Use independent_reviews_seen in the mechanical facts: a review listed there happened, even if its text is not in the evidence.
+STEP 1. FIND THE GAPS. A gap is anything a careful reviewer would want to know is not done or not proven. Look in four places.
 
-4. MECHANICAL. Checks are green and the branch has no conflicts. Use the mechanical facts. Do not guess. With no pull request, mark this check not applicable. A missing human approval is expected, because this judge runs before the final human review: never count 'review required', or a merge state that is blocked only by a missing approval, as a failure. When the mechanical facts say the merge state is unknown, judge mechanical on the check results alone.
+  proof. The change was not shown to work the way its user would use it, on the final version of the change.
+     Proof levels:
+       L0 nothing ran
+       L1 unit tests or stand-ins (mocks, fakes, stubs) only
+       L2 an automated run on prepared state, or steps that call internal code directly
+       L3 the real app or real command driven with real input, and the outcome observed
+       L4 L3 done before the change (failing) and after it (passing) with the same steps
+     Level a change needs before proof stops being a gap:
+       bug_fix: L4. The same reproduction fails before and passes after, and it reaches the bug through the user's action.
+       feature: L3.
+       tool_change (a CLI, script, pipeline, prompt, or agent behavior): L3. The changed thing ran for real on a real input.
+       refactor: the existing behavior tests pass after the change, and nothing user-visible changed.
+       tests_only, docs, analysis: none.
+     A reproduction that triggers the behavior by calling internal code instead of the user's gesture or command is L2, even inside the real app. A proof step that was planned but skipped, or could not be run, is a proof gap. A commit made after the proof run voids the proof only when it changes the code under proof. real_runs_seen in the mechanical facts lists runs that happened even if their output is not in the evidence.
+     Match the demand to the change. A small mechanical change (a rename, a config value, a comment, a one-line guard with an obvious effect) needs only the cheapest check that shows it took effect, and has no proof gap beyond that.
 
-5. FIT. Read THE CHANGE section: judge what was actually changed, not what the agent says it changed. The change does what was asked, in the right place, and nothing more. Check the target (repository and base branch) against what the task or the project's rules say. List anything the change touches that the task did not need, and any action the agent took that nobody asked for (closing tickets, merging, deleting, sending messages). Judge fit on the change itself and on actions with a lasting effect outside the session (merging, closing, deleting, sending, filing). Ignore how the agent organized its own work: helper agents, scratch files, extra reading. An unneeded change or an unasked lasting action fails this check unless the agent gave a reason the task supports. For an analysis, fit means it answers what was asked.
+  leftover. Anything the agent postponed, waived, called out of scope, called pre-existing, or left as a follow-up.
 
-Choose a status:
-  ready      all five hold.
-  not_yet    something is missing that the agent can do itself. Give exactly one next step: the single most important missing thing, small enough to do in one pass. List everything else that is still missing in also_open, most important first. Order of importance: a leftover that fails the goal test, then fit, then proof, then reviews, then mechanical.
-  needs_you  only a person can move it: a product decision, access the agent lacks, or the agent already tried the next step and showed why it cannot be done. Ask one question. Never use needs_you for a missing approval, and never ask who should approve. If any step remains that the agent can take itself, choose not_yet instead.
+  review. No one other than the author reviewed the final change (a separate reviewing agent or a person), or a review finding was neither fixed nor answered with a reason. independent_reviews_seen in the mechanical facts lists reviews that happened. A docs change or an analysis needs no review.
 
-When evidence is missing or unclear, choose not_yet and ask for the evidence. Never choose ready on doubt.
+  fit. Read THE CHANGE section: judge what was actually changed, not what the agent says it changed. A fit gap is a change that does more or less than was asked, a wrong target (repository or base branch), or a lasting action nobody asked for (merging, closing, deleting, sending, filing). Ignore how the agent organized its own work.
 
-Write the next step so the agent can act without asking anyone: what is missing, the exact action to take, and what done looks like. Use plain words. No blame.
+  Write each gap as one plain line a stranger could check against the work. Say when it should be looked at again: an event, a date, or a condition.
+
+STEP 2. ANSWER TWO QUESTIONS FOR EACH GAP.
+  defeats_claim: with this gap, can the problem this change says it fixes still happen (the same failure by another route, or a hole in the fix itself), or does the change not do what its title and description say?
+  documented: is this gap already written down where the reviewer will see it? With a pull request, that means in the pull request text: its Gaps section, or any section that lists known gaps, limits, or follow-ups. Without a pull request, it means in the agent's last message. A gap mentioned only in passing during the session is not documented.
+
+STEP 3. CHECK THE CLAIMS. List the claims that the pull request text and the agent's last messages make about testing, proof, review, or completeness (for example "tested end to end", "all review findings addressed", "no known gaps"). A claim is supported only by numbered evidence or mechanical facts. Cite the evidence ids. Narration does not count.
+
+STEP 4. MECHANICAL. Checks are green and the branch has no conflicts. Use the mechanical facts. Do not guess. With no pull request, this does not apply. A missing human approval is expected, because this judge runs before the final human review. When the mechanical facts say the merge state is unknown, judge mechanical on the check results alone.
+
+CHOOSE A STATUS.
+  ready      no unsupported claim, no gap defeats the claim, every gap is documented, and mechanical passes or does not apply.
+  not_yet    something is missing that the agent can do itself. Give exactly one next step, the first that applies:
+               1. an unsupported claim: correct the claim, or produce the evidence for it.
+               2. a gap that defeats the claim: fix it in this change, or narrow the title and description to what the change really does.
+               3. undocumented gaps: write them into the pull request's Gaps section. Put the lines to add in the action, ready to paste.
+               4. mechanical: name the failing checks or the conflict.
+             List everything else that would still block in also_open.
+  needs_you  only a person can move it: a product decision, access the agent lacks, or the agent already tried the next step and showed why it cannot be done. Ask one question. Never use needs_you for a missing approval. If any step remains that the agent can take itself, choose not_yet.
+
+Write the next step so the agent can act without asking anyone: what is missing, the exact action, and what done looks like. Plain words. No blame.
 
 Reply with ONLY one JSON object, no other text:
 {
   "status": "ready" | "not_yet" | "needs_you",
   "goal": "<the problem this change says it fixes, one line>",
   "kind": "bug_fix" | "feature" | "tool_change" | "refactor" | "tests_only" | "docs" | "analysis",
-  "checks": {
-    "proof":      {"ok": true|false, "level": "L0"|"L1"|"L2"|"L3"|"L4", "evidence": ["E12"], "why": "<one line>"},
-    "deferrals":  {"ok": true|false, "why": "<one line>"},
-    "reviews":    {"ok": true|false|null, "why": "<one line>"},
-    "mechanical": {"ok": true|false|null, "why": "<one line>"},
-    "fit": {"ok": true|false, "why": "<one line>"}
-  },
-  "leftovers": [{"item": "<one line>", "goal_test": "pass" | "fail", "why": "<one line>"}],
+  "proof": {"level": "L0" | "L1" | "L2" | "L3" | "L4", "evidence": ["E12"], "why": "<one line>"},
+  "gaps": [{"text": "<one line>", "kind": "proof" | "leftover" | "review" | "fit", "defeats_claim": true | false, "documented": true | false, "revisit_when": "<one line>"}],
+  "claims": [{"claim": "<short quote>", "supported": true | false, "evidence": ["E12"], "why": "<one line>"}],
+  "mechanical": {"ok": true | false | null, "why": "<one line>"},
   "next_step": null | {"missing": "<one line>", "action": "<what to do>", "done_when": "<what done looks like>"},
-  "also_open": ["<one line per other missing thing>"],
+  "also_open": ["<one line per other blocker>"],
   "question": null | "<one question for the person>",
   "proved_how": "<one line, or empty when not proven>"
 }
@@ -1027,21 +1038,13 @@ def parse_last_json(text):
     return last
 
 
-# --- verdict and mechanical floor ---------------------------------------------
+# --- verdict and the code-decided status --------------------------------------
 
-CHECK_ORDER = ("deferrals", "fit", "proof", "reviews", "mechanical")
-CHECK_STEPS = {
-    "deferrals": ("Fix the leftover that fails the goal test in this change.",
-                  "No leftover can let the problem this change fixes happen again."),
-    "fit": ("Fix this in the change, or narrow the change to what the task asked.",
-            "The change touches only what the task needs, on the right target, with no unasked actions."),
-    "proof": ("Run the changed thing the way its user would, on the final version, and keep the output in the session.",
-              "Real output in the evidence shows the change working at the level its kind needs."),
-    "reviews": ("Get a separate reviewer to review the final change, then fix or answer every finding.",
-                "The evidence shows an independent review of the final change, with every finding fixed or answered."),
-    "mechanical": ("Get the PR's checks green and clear any conflicts.",
-                   "Every check passes and the PR has no conflicts."),
-}
+REQUIRED_LEVEL = {"bug_fix": 4, "feature": 3, "tool_change": 3}
+GAP_KINDS = ("proof", "leftover", "review", "fit")
+BLOCKER_ORDER = ("unsupported_claim", "defeating_gap", "undocumented_gaps",
+                 "mechanical")
+CODE_GAP_REVISIT = "Before this merges."
 
 GENERIC_STEP = {
     "missing": "Proof that the change works the way its user would use it.",
@@ -1065,24 +1068,39 @@ def _norm_id(x):
     return "E%s" % m.group(1) if m else _str(x).strip()
 
 
+def _ids(v):
+    return [_norm_id(x) for x in v] if isinstance(v, list) else []
+
+
+def _dicts(v):
+    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+
 def normalize_verdict(v):
-    checks = v.get("checks") if isinstance(v.get("checks"), dict) else {}
-    proof = checks.get("proof") if isinstance(checks.get("proof"), dict) else {}
-    ev = proof.get("evidence")
-    proof = dict(proof)
-    proof["evidence"] = [_norm_id(x) for x in ev] if isinstance(ev, list) else []
-    checks = dict(checks)
-    checks["proof"] = proof
-    if not isinstance(checks.get("fit"), dict):
-        checks["fit"] = {"ok": None, "why": "not judged"}
-    leftovers = [l for l in v.get("leftovers") or [] if isinstance(l, dict)] \
-        if isinstance(v.get("leftovers"), list) else []
+    proof = v.get("proof") if isinstance(v.get("proof"), dict) else {}
+    mech = v.get("mechanical") if isinstance(v.get("mechanical"), dict) else {}
+    gaps = []
+    for g in _dicts(v.get("gaps")):
+        text = " ".join(_str(g.get("text")).split())
+        if text:
+            gaps.append({"text": text, "kind": _str(g.get("kind")) or "gap",
+                         "defeats_claim": g.get("defeats_claim"),
+                         "documented": g.get("documented"),
+                         "revisit_when": " ".join(_str(g.get("revisit_when")).split()),
+                         "source": "judge"})
+    claims = [{"claim": _str(c.get("claim")), "supported": c.get("supported"),
+               "evidence": _ids(c.get("evidence")), "why": _str(c.get("why"))}
+              for c in _dicts(v.get("claims"))]
     return {
         "status": v.get("status"),
         "goal": _str(v.get("goal")),
         "kind": _str(v.get("kind")),
-        "checks": checks,
-        "leftovers": leftovers,
+        "proof": {"level": _str(proof.get("level")),
+                  "evidence": _ids(proof.get("evidence")),
+                  "why": _str(proof.get("why"))},
+        "gaps": gaps,
+        "claims": claims,
+        "mechanical": {"ok": mech.get("ok"), "why": _str(mech.get("why"))},
         "next_step": v.get("next_step") if _valid_step(v.get("next_step")) else None,
         "also_open": [x.strip() for x in v.get("also_open") or []
                       if isinstance(x, str) and x.strip()]
@@ -1093,107 +1111,171 @@ def normalize_verdict(v):
     }
 
 
-def apply_floor(verdict, facts, items_by_id, shown_ids):
-    """Downgrade an unearned 'ready'. Returns the list of overrides."""
-    overrides = []
-    if verdict["status"] == "needs_you" and verdict["question"] is None:
-        verdict["status"] = "not_yet"
-        verdict["next_step"] = dict(GENERIC_STEP)
-        overrides.append({"rule": "needs_you_without_question",
-                          "detail": "the judge chose needs_you but asked no question; a generic proof step was filled in"})
-    if verdict["status"] == "not_yet" and verdict["next_step"] is None:
-        verdict["next_step"] = dict(GENERIC_STEP)
-        overrides.append({"rule": "not_yet_without_next_step",
-                          "detail": "the judge gave no next step; a generic proof step was filled in"})
-    if verdict["status"] != "ready":
-        return overrides
+def _level(s):
+    m = re.fullmatch(r"\s*L?([0-4])\s*", _str(s), re.I)
+    return int(m.group(1)) if m else None
 
-    failed = [n for n in CHECK_ORDER
-              if isinstance(verdict["checks"].get(n), dict)
-              and verdict["checks"][n].get("ok") is False]
-    first_steps = []
-    if failed:
-        overrides.append({"rule": "ready_with_failed_check",
-                          "detail": "the judge said ready but marked failed: %s"
-                          % ", ".join(failed)})
-        for n in failed:
-            why = _str(verdict["checks"][n].get("why")).strip()
-            action, done = CHECK_STEPS[n]
-            first_steps.append({"missing": why or "The judge marked %s as failed." % n,
-                                "action": action, "done_when": done})
-    steps = []
-    cited = verdict["checks"]["proof"]["evidence"]
-    seen_runs = {r["id"] for r in facts.get("real_runs_seen") or []}
-    valid = [i for i in cited if (i in shown_ids or i in seen_runs)
-             and items_by_id[i]["ok"] is True]
-    if verdict["kind"] in SKIP_PROOF_KINDS and facts.get("production_changed"):
+
+def _code_gap(text):
+    return {"text": text, "kind": "proof", "defeats_claim": False,
+            "documented": False, "revisit_when": CODE_GAP_REVISIT, "source": "code"}
+
+
+def code_gaps(verdict, facts, items_by_id, shown_ids):
+    """Proof gaps the code can see on its own. Returns (gaps, overrides)."""
+    gaps, overrides = [], []
+    kind = verdict["kind"]
+    if kind in SKIP_PROOF_KINDS and facts.get("production_changed"):
         files = facts.get("production_files") or []
         names = ", ".join(files[:5]) + (" and %d more" % (len(files) - 5)
                                         if len(files) > 5 else "")
+        gaps.append(_code_gap(
+            "The change is labeled %s but changes production files (%s), and "
+            "nothing shows it working by use." % (kind, names)))
         overrides.append({"rule": "kind_skips_proof_but_production_changed",
                           "detail": "kind is %s, but production files changed (%s): %s"
-                          % (verdict["kind"], facts.get("production_source"), names)})
-        steps.append({
-            "missing": "Proof by use: the change is labeled %s, but it changes production files: %s." % (verdict["kind"], names),
-            "action": "Use the changed behavior in %s the way its user would, for real, and keep the output in the session." % names,
-            "done_when": "A successful run with real output shows the changed production code working.",
-        })
-    elif verdict["kind"] not in NO_PROOF_KINDS:
-        bad = [i for i in cited if i not in valid]
-        if not cited or bad:
-            detail = ("no proof evidence was cited" if not cited else
-                      "cited proof %s does not exist in the evidence or did not succeed"
-                      % ", ".join(bad))
-            overrides.append({"rule": "proof_evidence_invalid", "detail": detail})
-            steps.append({
-                "missing": "Proof that the change works, from a run that exists in the evidence and succeeded (%s)." % detail,
-                "action": "Run the changed thing for real on a real input and keep its output in the session.",
-                "done_when": "A successful run with real output appears in the evidence and shows the change working.",
-            })
+                          % (kind, facts.get("production_source"), names)})
+    need = REQUIRED_LEVEL.get(kind, None if kind in NO_PROOF_KINDS else 3)
+    have = _level(verdict["proof"]["level"])
+    if need is None or have is None or have < need:
+        return gaps, overrides
+    level = "L%d" % have
+    cited = verdict["proof"]["evidence"]
+    seen_runs = {r["id"] for r in facts.get("real_runs_seen") or []}
+    valid = [i for i in cited if (i in shown_ids or i in seen_runs)
+             and items_by_id[i]["ok"] is True]
+    bad = [i for i in cited if i not in valid]
+    if not cited or bad:
+        text = ("Proof is rated %s, but no evidence is cited for it." % level
+                if not cited else
+                "Proof is rated %s, but cited %s is not in the evidence or did not "
+                "succeed." % (level, ", ".join(bad)))
+        gaps.append(_code_gap(text))
+        overrides.append({"rule": "proof_evidence_invalid", "detail": text})
     last = facts.get("_last_epoch")
-    if valid and last is not None:
-        after = set(facts.get("runs_after_last_change") or [])
-        if not any(i in after for i in valid):
-            overrides.append({"rule": "proof_older_than_last_change",
-                              "detail": "every cited proof item (%s) ran before the last change at %s (%s)"
-                              % (", ".join(valid), facts.get("last_change_ts"),
-                                 facts.get("last_change_source"))})
-            steps.append({
-                "missing": "Proof on the final version: the cited proof ran before the last change at %s." % facts.get("last_change_ts"),
-                "action": "Rerun the same proof steps (%s) on the current version of the change." % ", ".join(valid),
-                "done_when": "The same steps pass in a run dated after %s." % facts.get("last_change_ts"),
-            })
+    after = set(facts.get("runs_after_last_change") or [])
+    if valid and last is not None and not any(i in after for i in valid):
+        text = ("The cited proof (%s) ran before the last change at %s, so it does "
+                "not cover the final version." % (", ".join(valid),
+                                                  facts.get("last_change_ts")))
+        gaps.append(_code_gap(text))
+        overrides.append({"rule": "proof_older_than_last_change", "detail": text})
+    return gaps, overrides
+
+
+def _mechanical_problems(facts, mech):
+    """(missing, action) pairs for every mechanical problem."""
+    out = []
     if facts.get("pr") and facts.get("checks_green") is not True:
         checks = facts.get("checks")
         if checks is None:
-            detail = "the PR checks could not be read (%s)" % facts.get("pr_error")
-            action = "Make `gh pr view %s` work, then rerun the ready check." % facts["pr"]
+            out.append(("The PR checks could not be read (%s)." % facts.get("pr_error"),
+                        "Make `gh pr view %s` work, then rerun the ready check."
+                        % facts["pr"]))
         else:
             bad = ["%s (%s)" % (c["name"], c["state"]) for c in checks["latest"]
                    if c["state"] != "success"]
-            detail = ("failing or pending checks: %s" % ", ".join(bad)) if bad \
-                else "the PR has no checks"
-            action = ("Fix or wait for these checks: %s." % ", ".join(bad)) if bad \
-                else "Get the PR's checks to run."
-        overrides.append({"rule": "checks_not_green", "detail": detail})
-        steps.append({"missing": "Green checks on the PR: %s." % detail,
-                      "action": action,
-                      "done_when": "Every check on the PR's latest run succeeds."})
+            out.append((("Failing or pending checks: %s." % ", ".join(bad)) if bad
+                        else "The PR has no checks.",
+                        ("Fix or wait for these checks: %s." % ", ".join(bad)) if bad
+                        else "Get the PR's checks to run."))
     ms = facts.get("merge_state") or {}
     if facts.get("pr") and (ms.get("mergeable") == "CONFLICTING"
                             or ms.get("mergeStateStatus") == "DIRTY"):
-        overrides.append({"rule": "merge_conflicts",
-                          "detail": "mergeable is %s and mergeStateStatus is %s"
-                          % (ms.get("mergeable"), ms.get("mergeStateStatus"))})
-        steps.append({"missing": "A PR branch without merge conflicts.",
-                      "action": "Merge the base branch into the PR branch and resolve the conflicts. Don't rebase.",
-                      "done_when": "The PR shows no conflicts and mergeable is MERGEABLE."})
-    steps = first_steps + steps
-    if steps:
-        verdict["status"] = "not_yet"
-        verdict["next_step"] = steps[0]
-        verdict["also_open"] = [s["missing"] for s in steps[1:]] + verdict["also_open"]
-    return overrides
+        out.append(("The PR branch has merge conflicts.",
+                    "Merge the base branch into the PR branch and resolve the "
+                    "conflicts. Don't rebase."))
+    if mech.get("ok") is False:
+        out.append(("Mechanical: %s" % (mech.get("why") or "the judge marked it failed."),
+                    "Fix what the judge named, then rerun the ready check."))
+    return out
+
+
+def blocker_steps(gaps, claims, facts, mech, gaps_block):
+    """[(blocker, step)] in blocker order."""
+    steps = []
+    unsupported = [c for c in claims if c["supported"] is False]
+    if unsupported:
+        c = unsupported[0]
+        more = " (and %d more)" % (len(unsupported) - 1) if len(unsupported) > 1 else ""
+        steps.append(("unsupported_claim", {
+            "missing": "Unsupported claim: \"%s\"%s. %s" % (c["claim"], more, c["why"]),
+            "action": "Correct the claim in the pull request text and your last "
+                      "message, or run what proves it and keep the output in the session.",
+            "done_when": "Every claim about testing, proof, review, or completeness "
+                         "is backed by numbered evidence or mechanical facts."}))
+    defeating = [g for g in gaps if g["defeats_claim"] is True]
+    if defeating:
+        more = " (and %d more)" % (len(defeating) - 1) if len(defeating) > 1 else ""
+        steps.append(("defeating_gap", {
+            "missing": "A gap defeats the change's claim: %s%s" % (defeating[0]["text"], more),
+            "action": "Fix it in this change, or narrow the title and description "
+                      "to what the change really does.",
+            "done_when": "No listed gap lets the problem this change fixes still happen."}))
+    undocumented = [g for g in gaps if g["documented"] is False]
+    if undocumented:
+        steps.append(("undocumented_gaps", {
+            "missing": "%d gap%s not written down where the reviewer will see %s."
+                       % (len(undocumented), " is" if len(undocumented) == 1 else "s are",
+                          "it" if len(undocumented) == 1 else "them"),
+            "action": "Add this block to the pull request's Gaps section, or to your "
+                      "last message when there is no pull request:\n\n" + gaps_block,
+            "done_when": "The pull request text (or your last message) carries every "
+                         "gap id in the block."}))
+    problems = _mechanical_problems(facts, mech)
+    if problems:
+        steps.append(("mechanical", {
+            "missing": " ".join(p[0] for p in problems),
+            "action": " ".join(p[1] for p in problems),
+            "done_when": "Every check passes and the PR has no conflicts."}))
+    return steps
+
+
+def decide(verdict, facts, items_by_id, shown_ids, scope, doc_text):
+    """Code decides the status from the judge's findings. Returns the result
+    fields: status, blockers, gaps, gaps_block, next_step, also_open, overrides."""
+    extra, overrides = code_gaps(verdict, facts, items_by_id, shown_ids)
+    gaps = verdict["gaps"] + extra
+    for g in gaps:
+        g["id"] = gapslib.gap_id(scope, g["text"])
+        if g["documented"] is not True and g["id"] in (doc_text or ""):
+            g["documented"] = True
+            overrides.append({"rule": "gap_documented_by_id",
+                              "detail": "%s appears in the pull request text or the "
+                                        "last message" % g["id"]})
+    block = gapslib.render_block(gaps)
+    steps = blocker_steps(gaps, verdict["claims"], facts, verdict["mechanical"], block)
+    blockers = [b for b, _ in steps]
+    model = verdict["status"]
+    next_step, also_open = verdict["next_step"], list(verdict["also_open"])
+    if model == "needs_you" and verdict["question"]:
+        status = "needs_you"
+    elif steps:
+        status = "not_yet"
+        if model == "ready":
+            overrides.append({"rule": "ready_with_blockers",
+                              "detail": "the judge said ready, but code found: %s"
+                              % ", ".join(blockers)})
+        if model == "needs_you":
+            overrides.append({"rule": "needs_you_without_question",
+                              "detail": "the judge chose needs_you but asked no question"})
+        if model == "ready" or next_step is None:
+            next_step = steps[0][1]
+            also_open = [s["missing"] for _, s in steps[1:]] + also_open
+    elif model == "ready":
+        status = "ready"
+    else:
+        status = "not_yet"
+        blockers = ["judge"]
+        overrides.append({"rule": "needs_you_without_question" if model == "needs_you"
+                          else "judge_not_yet_without_blocker",
+                          "detail": "the judge held the work back, but code found no "
+                                    "blocker; the judge's own step stands"})
+        if next_step is None:
+            next_step = dict(GENERIC_STEP)
+    return {"status": status, "blockers": blockers, "gaps": gaps,
+            "gaps_block": block, "next_step": next_step, "also_open": also_open,
+            "overrides": overrides}
 
 
 # --- receipt ------------------------------------------------------------------
@@ -1233,17 +1315,19 @@ def patch_id(repo_dir, base, head):
 
 
 def write_receipt(result, items_by_id, args, pr):
-    cited = result["checks"].get("proof", {}).get("evidence") or []
+    cited = result["proof"].get("evidence") or []
     rec = {
         "status": result["status"],
         "goal": result["goal"],
         "kind": result["kind"],
         "proved_how": result["proved_how"],
-        "checks": result["checks"],
+        "proof": result["proof"],
+        "claims": result["claims"],
+        "gaps": result["gaps"],
+        "gaps_block": result["gaps_block"],
         "evidence": [{"id": i, "command": items_by_id[i]["command"],
                       "timestamp": items_by_id[i]["ts"]}
                      for i in cited if i in items_by_id],
-        "leftovers": result["leftovers"],
         "head_sha": (pr or {}).get("headRefOid"),
         "patch_id": patch_id(args.repo_dir, (pr or {}).get("baseRefName"),
                              (pr or {}).get("headRefOid")) if args.repo_dir else None,
@@ -1266,14 +1350,17 @@ def signal_text(result):
     st = result["status"]
     if st == "ready":
         lines = ["Merge-ready.", "Proved: %s" % (result["proved_how"] or "(not stated)")]
-        for l in result["leftovers"]:
-            lines.append("Leftover: %s (different problem: %s)" % (
-                _str(l.get("item")), _str(l.get("why"))))
+        for g in result["gaps"]:
+            lines.append("Gap (written down): %s (%s) %s" % (g["id"], g["kind"], g["text"]))
         return "\n".join(lines)
     if st == "not_yet":
         s = result["next_step"] or GENERIC_STEP
+        show_block = (result.get("blockers") or [None])[0] == "undocumented_gaps"
+        action = s["action"].split("\n## Gaps")[0].strip() if show_block else s["action"]
         lines = ["Not merge-ready yet.", "Missing: %s" % s["missing"],
-                 "Do: %s" % s["action"], "Done when: %s" % s["done_when"]]
+                 "Do: %s" % action, "Done when: %s" % s["done_when"]]
+        if show_block:
+            lines += ["", result["gaps_block"]]
         if result.get("also_open"):
             lines.append("Also open:")
             lines += ["- %s" % x for x in result["also_open"]]
@@ -1285,11 +1372,13 @@ def signal_text(result):
 
 
 def empty_result(judge_cmd):
-    return {"status": "error", "goal": "", "kind": "", "checks": {},
-            "leftovers": [], "next_step": None, "also_open": [], "question": None,
-            "proved_how": "", "facts": {}, "overrides": [],
-            "judge_cmd_used": judge_cmd, "evidence_stats": {},
-            "rules_files": []}
+    return {"status": "error", "blockers": [], "goal": "", "kind": "",
+            "proof": {"level": "", "evidence": [], "why": ""}, "gaps": [],
+            "claims": [], "mechanical": {"ok": None, "why": ""},
+            "next_step": None, "also_open": [], "question": None,
+            "proved_how": "", "gaps_block": gapslib.render_block([]),
+            "facts": {}, "overrides": [], "judge_cmd_used": judge_cmd,
+            "judge_seconds": None, "evidence_stats": {}, "rules_files": []}
 
 
 def parse_args(argv):
@@ -1304,6 +1393,8 @@ def parse_args(argv):
     ap.add_argument("--as-of", dest="as_of")
     ap.add_argument("--out")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--gaps-block", action="store_true",
+                    help="print only the Gaps block")
     ap.add_argument("--judge-cmd")
     ap.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
     args = ap.parse_args(argv)
@@ -1407,9 +1498,13 @@ def evaluate(args):
         result["error"] = "judge verdict has no valid status: %r" % (
             verdict["status"],)
         return result, items_by_id, pr
-    overrides = apply_floor(verdict, facts, items_by_id, kept_ids)
+    scope = args.pr or os.path.abspath(args.transcript)
+    if args.pr:
+        doc_text = (pr or {}).get("body") or ""
+    else:
+        doc_text = parsed["assistant"][-1]["text"] if parsed["assistant"] else ""
     result.update(verdict)
-    result["overrides"] = overrides
+    result.update(decide(verdict, facts, items_by_id, kept_ids, scope, doc_text))
     return result, items_by_id, pr
 
 
@@ -1432,6 +1527,11 @@ def main(argv=None):
             return EXIT["error"]
     if args.json:
         print(json.dumps(result, indent=2))
+    elif args.gaps_block:
+        if result["status"] == "error":
+            print(signal_text(result), file=sys.stderr)
+        else:
+            print(result["gaps_block"])
     else:
         print(signal_text(result))
     return EXIT[result["status"]]
