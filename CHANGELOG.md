@@ -9,10 +9,8 @@ All notable changes to proofgate are documented here. Format follows
 ### Added
 
 - **`pg-ready`, a standalone ready check.** It reads a session transcript, and
-  optionally a PR, artifact directories, your standing rules (`--rules`), and your
-  past decisions (`--precedents`), and
-  asks a judge whether the work is
-  merge-ready. If it isn't, you get the one next step, or the one question only a
+  optionally a PR, artifact directories, and your standing rules (`--rules`), and
+  asks a judge (opus by default) whether the work is merge-ready. If it isn't, you get the one next step, or the one question only a
   person can answer. The judge rules on five checks: proof, deferrals, independent
   review, mechanical state, and fit (the change does what was asked, on the right
   target, and nothing more). Code collects the numbered evidence and the mechanical
@@ -35,6 +33,9 @@ All notable changes to proofgate are documented here. Format follows
   no PR or `gh` fails), and facts computed over the whole transcript list every
   independent review and successful real run, so the judge sees them even when the
   evidence budget cut their text.
+- `--as-of <time>` judges a PR as it stood at a past moment: commits, reviews,
+  comments, check runs, and the diff as of that time, with the merge state treated as
+  unknown rather than as a conflict.
 
 ## [0.3.2] - 2026-11-07
 

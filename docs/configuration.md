@@ -16,7 +16,7 @@ in it survives plugin updates.
     "llm_judge": true
   },
   "llm_judge_cmd": "claude -p --model haiku --setting-sources '' --strict-mcp-config --no-session-persistence --disable-slash-commands --tools ''",
-  "ready_judge_cmd": "claude -p --model sonnet --setting-sources '' --strict-mcp-config --no-session-persistence --disable-slash-commands --tools ''",
+  "ready_judge_cmd": "claude -p --model opus --setting-sources '' --strict-mcp-config --no-session-persistence --disable-slash-commands --tools ''",
   "notify_heads": ["notify-send", "terminal-notifier"],
   "notify_window_seconds": 300,
   "scope_budget": [50, 150]
@@ -87,7 +87,7 @@ Other behavior to know:
 
 `pg-ready` is a command you run yourself; no hook runs it. `ready_judge_cmd` is the
 shell command it pipes its prompt into. The `--judge-cmd` flag wins over this key,
-and with neither set, the check uses the default shown above: sonnet with your
+and with neither set, the check uses the default shown above: opus with your
 normal sign-in and no settings, plugins, MCP servers, slash commands, or tools. The
 same `settings.json` sign-in caveat as the Stop gate applies. Unlike the Stop gate,
 the ready check never passes on a judge failure: an error, a timeout after 240
@@ -96,10 +96,12 @@ seconds, or a reply with no valid JSON verdict exits `2`.
 To hold the check to your standing rules, such as which branch to target or how to
 test, keep them in plain-text files and pass each with `--rules <file>`. The judge
 treats a broken rule as a failed check. There's no `config.json` key for rules
-files. To have the check hold work to the bar you actually use, pass a JSON-lines file of
-your past decisions with `--precedents <file>`, one
-`{"outcome": "accepted" | "sent_back", "summary": "<one or two plain lines>"}` per
-line. Like rules, it has no `config.json` key. See the
+files.
+
+To judge a pull request as it stood at a past moment, such as when you replay an old
+session, pass `--as-of <ISO 8601 time>` with `--pr`. The check reads the PR's commits,
+reviews, comments, check runs, and diff as of that time through `gh`, and treats the
+merge state as unknown. See the
 [ready check](architecture.md#ready-check) for what it checks, including the
 `analysis` kind, which paths count as production files, and how it shows the judge
 the change itself.

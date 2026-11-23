@@ -116,10 +116,12 @@ def run_ready(args, data_dir, path_prefix=None, timeout=60):
                           timeout=timeout)
 
 
-def fake_gh(tmp_path, pr=None, fail=False, diff=None):
-    """A `gh` on PATH: `pr view` prints `pr` as JSON; `pr diff` prints `diff`,
-    or fails when no diff is given. With fail=True every call fails. Each
-    call's arguments are appended to gh-args.txt."""
+def fake_gh(tmp_path, pr=None, fail=False, diff=None, check_runs=None,
+            compare=None):
+    """A `gh` on PATH: `pr view` prints `pr` as JSON; `pr diff` prints `diff`;
+    `api .../check-runs` prints `check_runs` (raw text); `api .../compare/...`
+    prints `compare`. A call whose text is not given fails. With fail=True every
+    call fails. Each call's arguments are appended to gh-args.txt."""
     d = tmp_path / "fakebin"
     d.mkdir(exist_ok=True)
     gh = d / "gh"
@@ -128,15 +130,24 @@ def fake_gh(tmp_path, pr=None, fail=False, diff=None):
     else:
         pf = tmp_path / "pr.json"
         pf.write_text(json.dumps(pr))
-        df = tmp_path / "pr.diff"
-        if diff is not None:
-            df.write_text(diff)
+        files = {}
+        for key, text in (("diff", diff), ("runs", check_runs),
+                          ("compare", compare)):
+            f = tmp_path / ("gh-%s.txt" % key)
+            if text is not None:
+                f.write_text(text)
+            files[key] = f
         gh.write_text(
-            "#!/bin/sh\necho \"$@\" >> '%s'\n"
-            "if [ \"$2\" = diff ]; then\n"
-            "  [ -f '%s' ] || { echo 'no diff' >&2; exit 1; }\n"
-            "  cat '%s'; exit 0\nfi\ncat '%s'\n"
-            % (tmp_path / "gh-args.txt", df, df, pf))
+            "#!/bin/sh\necho \"$@\" >> '%(log)s'\n"
+            "out() { [ -f \"$1\" ] || { echo \"HTTP 404: no $2\" >&2; exit 1; }; "
+            "cat \"$1\"; exit 0; }\n"
+            "case \"$1 $2\" in\n"
+            "  'pr diff') out '%(diff)s' diff ;;\n"
+            "  api*check-runs*) out '%(runs)s' check-runs ;;\n"
+            "  api*compare*) out '%(compare)s' compare ;;\n"
+            "esac\ncat '%(pr)s'\n"
+            % {"log": tmp_path / "gh-args.txt", "pr": pf, "diff": files["diff"],
+               "runs": files["runs"], "compare": files["compare"]})
     gh.chmod(0o755)
     return d
 

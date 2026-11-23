@@ -278,9 +278,9 @@ def test_judge_command_resolution_order(tmp_path):
     assert rc.resolve_judge_cmd(None, {}) == rc.DEFAULT_JUDGE_CMD
 
 
-def test_default_judge_is_isolated_sonnet():
+def test_default_judge_is_isolated_opus():
     cmd = rc.DEFAULT_JUDGE_CMD
-    assert cmd.startswith("claude -p --model sonnet ")
+    assert cmd.startswith("claude -p --model opus ")
     for flag in ("--setting-sources ''", "--strict-mcp-config",
                  "--no-session-persistence", "--disable-slash-commands",
                  "--tools ''"):

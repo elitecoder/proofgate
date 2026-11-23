@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "verify-gate"))
 import pg_common as pg  # noqa: E402
 from stop_gate import _clip, _result_text  # noqa: E402
 
-DEFAULT_JUDGE_CMD = ("claude -p --model sonnet --setting-sources '' "
+DEFAULT_JUDGE_CMD = ("claude -p --model opus --setting-sources '' "
                      "--strict-mcp-config --no-session-persistence "
                      "--disable-slash-commands --tools ''")
 JUDGE_ENV_GUARD = "PROOFGATE_JUDGE"
@@ -51,8 +51,6 @@ KINDS = ("bug_fix", "feature", "tool_change", "refactor", "tests_only", "docs",
 NO_PROOF_KINDS = {"refactor", "tests_only", "docs", "analysis"}
 SKIP_PROOF_KINDS = {"tests_only", "docs", "analysis"}
 RULES_FILE_CHARS = 12000
-PRECEDENT_CHARS = 500
-PRECEDENTS_TOTAL_CHARS = 30000
 CHANGE_CHARS = 40000
 EDIT_STR_CHARS = 600
 WRITE_HEAD_CHARS = 800
@@ -418,37 +416,6 @@ def read_rules(paths):
     return section
 
 
-def read_precedents(path):
-    """Return (section_text, count_used) from a JSON-lines decisions file."""
-    if not path:
-        return "", 0
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
-    except OSError as e:
-        raise InputError("cannot read precedents file %s: %s" % (path, e))
-    out, used, size = [], 0, 0
-    for line in lines:
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(rec, dict):
-            continue
-        outcome, summary = rec.get("outcome"), rec.get("summary")
-        if outcome not in ("accepted", "sent_back") or not isinstance(summary, str) \
-                or not summary.strip():
-            continue
-        label = "ACCEPTED" if outcome == "accepted" else "SENT BACK"
-        row = "%s: %s" % (label, " ".join(summary.split())[:PRECEDENT_CHARS])
-        if size + len(row) + 1 > PRECEDENTS_TOTAL_CHARS:
-            break
-        out.append(row)
-        size += len(row) + 1
-        used += 1
-    return "\n".join(out), used
-
-
 def _change_of(name, path, ti, ts):
     if name == "Write":
         return {"tool": "write", "path": path, "ts": ts,
@@ -629,7 +596,131 @@ def check_facts(rollup):
     return {"latest": runs, **counts}, green
 
 
-def render_pr(url, pr, err):
+_PR_URL_RE = re.compile(r"^https?://([^/]+)/([^/]+)/([^/]+)/pull/\d+")
+
+
+def _gh_api(host, path, extra=()):
+    """Run `gh api`. Returns (stdout, error_string)."""
+    cmd = ["gh", "api", path] + list(extra)
+    if host and host != "github.com":
+        cmd += ["--hostname", host]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=GH_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, "gh api %s could not run: %s" % (path, e)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip().splitlines()
+        return None, "gh api %s failed (exit %d): %s" % (
+            path, proc.returncode, err[0] if err else "no output")
+    return proc.stdout, None
+
+
+def _json_pages(text):
+    """`gh api --paginate` prints one JSON document per page, back to back."""
+    dec, i, out = json.JSONDecoder(), 0, []
+    text = text or ""
+    while True:
+        while i < len(text) and text[i].isspace():
+            i += 1
+        if i >= len(text):
+            return out
+        obj, i = dec.raw_decode(text, i)
+        out.append(obj)
+
+
+def _at_or_before(ts, t):
+    e = to_epoch(ts)
+    return e is not None and e <= t
+
+
+def check_runs_as_of(host, owner, repo, sha, t):
+    """Check runs of `sha` as they stood at epoch `t`, in rollup shape.
+    Returns (rollup, kept, dropped, error)."""
+    out, err = _gh_api(host, "repos/%s/%s/commits/%s/check-runs" % (owner, repo, sha),
+                       ["--paginate"])
+    if err:
+        return None, 0, 0, err
+    try:
+        pages = _json_pages(out)
+    except ValueError:
+        return None, 0, 0, "gh api check-runs returned output that is not JSON"
+    runs = []
+    for page in pages:
+        if isinstance(page, dict):
+            runs += [r for r in page.get("check_runs") or [] if isinstance(r, dict)]
+    rollup, dropped = [], 0
+    for r in runs:
+        base = {"__typename": "CheckRun", "name": r.get("name"),
+                "startedAt": r.get("started_at")}
+        if _at_or_before(r.get("completed_at"), t):
+            rollup.append(dict(base, status="COMPLETED",
+                               conclusion=str(r.get("conclusion") or "").upper(),
+                               completedAt=r.get("completed_at")))
+        elif _at_or_before(r.get("started_at"), t):
+            rollup.append(dict(base, status="IN_PROGRESS", conclusion=None,
+                               completedAt=None))
+        else:
+            dropped += 1
+    return rollup, len(rollup), dropped, None
+
+
+def pr_as_of(url, pr, as_of):
+    """The PR as it stood at `as_of`. Returns (pr, pr_err, diff, diff_err, facts)."""
+    t = to_epoch(as_of)
+    info = {"as_of": as_of, "as_of_head": None, "as_of_counts": {}}
+    counts = info["as_of_counts"]
+    commits = [c for c in pr.get("commits") or [] if isinstance(c, dict)]
+    kept_commits = [c for c in commits if _at_or_before(c.get("committedDate"), t)]
+    counts["commits_kept"] = len(kept_commits)
+    counts["commits_dropped"] = len(commits) - len(kept_commits)
+    if not kept_commits:
+        info["as_of_status"] = "not_opened"
+        return (None, "the PR had no commits at or before %s; judged without PR data"
+                % as_of, None, None, info)
+    info["as_of_status"] = "ok"
+    head = str(kept_commits[-1].get("oid") or "")
+    info["as_of_head"] = head
+    pr = dict(pr)
+    pr["commits"] = kept_commits
+    pr["headRefOid"] = head
+    for key, when in (("reviews", "submittedAt"), ("comments", "createdAt")):
+        items = [x for x in pr.get(key) or [] if isinstance(x, dict)]
+        kept = [x for x in items if _at_or_before(x.get(when), t)]
+        pr[key] = kept
+        counts[key + "_kept"] = len(kept)
+        counts[key + "_dropped"] = len(items) - len(kept)
+    pr["mergeable"] = None
+    pr["mergeStateStatus"] = None
+    pr["reviewDecision"] = None
+    pr["_merge_state_unknown"] = True
+
+    pr_err = None
+    m = _PR_URL_RE.match(url or "")
+    if not m:
+        err = "cannot read owner and repo from %s" % url
+        pr["_checks_unreadable"] = True
+        counts["check_runs_kept"] = counts["check_runs_dropped"] = 0
+        return pr, err, None, err, info
+    host, owner, repo = m.groups()
+    rollup, kept, dropped, err = check_runs_as_of(host, owner, repo, head, t)
+    counts["check_runs_kept"], counts["check_runs_dropped"] = kept, dropped
+    if err:
+        pr["_checks_unreadable"] = True
+        pr_err = err
+        info["as_of_checks_error"] = err
+    else:
+        pr["statusCheckRollup"] = rollup
+    diff, diff_err = _gh_api(
+        host, "repos/%s/%s/compare/%s...%s" % (owner, repo, pr.get("baseRefName"), head),
+        ["-H", "Accept: application/vnd.github.diff"])
+    if diff is not None:
+        pr["files"] = [{"path": f} for f in dict.fromkeys(
+            re.findall(r"(?m)^diff --git a/\S+ b/(\S+)", diff))]
+    return pr, pr_err, diff, diff_err, info
+
+
+def render_pr(url, pr, err, as_of=None):
     if not url:
         return "(no pull request given)"
     if pr is None:
@@ -665,7 +756,12 @@ def render_pr(url, pr, err):
             lines.append("  [%s] %s:\n%s" % (
                 c.get("createdAt"), _login(c),
                 _indent(_clip(str(c.get("body") or ""), PR_NOTE_CHARS))))
-    lines.append("BODY:\n" + _clip(str(pr.get("body") or ""), PR_BODY_CHARS))
+    if as_of:
+        lines.insert(0, "AS OF: %s (commits, reviews, comments, and checks after this "
+                        "time are left out)" % as_of)
+    label = ("BODY (current text; it may be newer than the as-of time):"
+             if as_of else "BODY:")
+    lines.append(label + "\n" + _clip(str(pr.get("body") or ""), PR_BODY_CHARS))
     return "\n".join(lines)
 
 
@@ -722,7 +818,7 @@ def is_review(it):
 def compute_facts(parsed, pr_url, pr, pr_err):
     facts = {"pr": pr_url or None, "pr_error": pr_err}
     if pr_url:
-        if pr is not None:
+        if pr is not None and not pr.get("_checks_unreadable"):
             checks, green = check_facts(pr.get("statusCheckRollup"))
         else:
             checks, green = None, False
@@ -737,6 +833,7 @@ def compute_facts(parsed, pr_url, pr, pr_err):
             green and p.get("mergeable") == "MERGEABLE"
             and p.get("reviewDecision") == "REVIEW_REQUIRED")
         facts["behind_base"] = p.get("mergeStateStatus") == "BEHIND"
+        facts["merge_state_unknown"] = bool(p.get("_merge_state_unknown"))
         facts["is_draft"] = p.get("isDraft")
         facts["pr_commits"] = [
             {"oid": str(c.get("oid") or "")[:10], "date": c.get("committedDate"),
@@ -790,7 +887,7 @@ def compute_facts(parsed, pr_url, pr, pr_err):
 
 # --- the judge ----------------------------------------------------------------
 
-READY_PROMPT = """You are a merge-readiness judge for work done by a coding agent. You did not write this work. You are given the task the agent was asked to do, numbered evidence of what actually ran ([E1], [E2], ...), the pull request if there is one, and mechanical facts. Decide whether the work is merge-ready. When a pull request is given, judge that pull request only. The session may have done other work; use it only where it bears on this pull request. The goal is the problem this pull request says it fixes. If it is not, name the ONE next step that moves it closest to merge-ready. If rules from the person are given, they are part of the bar. A change that breaks one of them is not merge-ready, and the check it belongs to fails: rules about how to test count under PROOF, and rules about targets, scope, and what not to touch count under FIT. Quote the rule in one line when you use it. If past decisions by this person are given, use them to set the bar. When they accepted similar work with similar proof and review, do not ask for more than they did. When they sent similar work back, check this work for the same gap first and name it if it is there. Rules still win over past decisions.
+READY_PROMPT = """You are a merge-readiness judge for work done by a coding agent. You did not write this work. You are given the task the agent was asked to do, numbered evidence of what actually ran ([E1], [E2], ...), the pull request if there is one, and mechanical facts. Decide whether the work is merge-ready. When a pull request is given, judge that pull request only. The session may have done other work; use it only where it bears on this pull request. The goal is the problem this pull request says it fixes. If it is not, name the ONE next step that moves it closest to merge-ready. If rules from the person are given, they are part of the bar. A change that breaks one of them is not merge-ready, and the check it belongs to fails: rules about how to test count under PROOF, and rules about targets, scope, and what not to touch count under FIT. Quote the rule in one line when you use it.
 
 Merge-ready means all five hold:
 
@@ -818,7 +915,7 @@ Merge-ready means all five hold:
 
 3. REVIEWS. Someone other than the author reviewed the final change: a separate reviewing agent or a person. Every finding is fixed or answered with a reason. If the evidence shows no independent review of the final change, this check fails, except for a docs change or an analysis. Use independent_reviews_seen in the mechanical facts: a review listed there happened, even if its text is not in the evidence.
 
-4. MECHANICAL. Checks are green and the branch has no conflicts. Use the mechanical facts. Do not guess. With no pull request, mark this check not applicable. A missing human approval is expected, because this judge runs before the final human review: never count 'review required', or a merge state that is blocked only by a missing approval, as a failure.
+4. MECHANICAL. Checks are green and the branch has no conflicts. Use the mechanical facts. Do not guess. With no pull request, mark this check not applicable. A missing human approval is expected, because this judge runs before the final human review: never count 'review required', or a merge state that is blocked only by a missing approval, as a failure. When the mechanical facts say the merge state is unknown, judge mechanical on the check results alone.
 
 5. FIT. Read THE CHANGE section: judge what was actually changed, not what the agent says it changed. The change does what was asked, in the right place, and nothing more. Check the target (repository and base branch) against what the task or the project's rules say. List anything the change touches that the task did not need, and any action the agent took that nobody asked for (closing tickets, merging, deleting, sending messages). Judge fit on the change itself and on actions with a lasting effect outside the session (merging, closing, deleting, sending, filing). Ignore how the agent organized its own work: helper agents, scratch files, extra reading. An unneeded change or an unasked lasting action fails this check unless the agent gave a reason the task supports. For an analysis, fit means it answers what was asked.
 
@@ -853,14 +950,12 @@ Reply with ONLY one JSON object, no other text:
 
 
 def build_prompt(task_text, pr_text, facts, evidence_text, last_text,
-                 rules_text="", precedents_text="", change_text=""):
+                 rules_text="", change_text=""):
     public = {k: v for k, v in facts.items() if not k.startswith("_")}
     rules = ("\n\n=== RULES THE PERSON GAVE ===\n" + rules_text) if rules_text else ""
     return (READY_PROMPT
             + "\n=== PULL REQUEST ===\n" + pr_text
             + rules
-            + (("\n\n=== PAST DECISIONS BY THIS PERSON ===\n" + precedents_text)
-               if precedents_text else "")
             + "\n\n=== TASK ===\n" + task_text
             + "\n\n=== THE CHANGE ===\n" + (change_text or "(no change recorded)")
             + "\n\n=== MECHANICAL FACTS ===\n" + json.dumps(public, indent=2)
@@ -1194,7 +1289,7 @@ def empty_result(judge_cmd):
             "leftovers": [], "next_step": None, "also_open": [], "question": None,
             "proved_how": "", "facts": {}, "overrides": [],
             "judge_cmd_used": judge_cmd, "evidence_stats": {},
-            "rules_files": [], "precedents_file": None, "precedents_used": 0}
+            "rules_files": []}
 
 
 def parse_args(argv):
@@ -1206,12 +1301,18 @@ def parse_args(argv):
     ap.add_argument("--repo-dir")
     ap.add_argument("--artifacts", nargs="+", action="extend", default=[])
     ap.add_argument("--rules", action="append", default=[])
-    ap.add_argument("--precedents")
+    ap.add_argument("--as-of", dest="as_of")
     ap.add_argument("--out")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--judge-cmd")
     ap.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.as_of is not None:
+        if not args.pr:
+            ap.error("--as-of needs --pr")
+        if to_epoch(args.as_of) is None:
+            ap.error("--as-of is not an ISO 8601 time: %s" % args.as_of)
+    return args
 
 
 def evaluate(args):
@@ -1224,20 +1325,19 @@ def evaluate(args):
         parsed = parse_transcript(args.transcript)
         arts = read_artifacts(args.artifacts)
         rules_text = read_rules(args.rules)
-        precedents_text, n_prec = read_precedents(args.precedents)
     except InputError as e:
         result["error"] = str(e)
         return result, {}, None
 
-    if args.precedents:
-        result["precedents_file"] = os.path.abspath(args.precedents)
-        result["precedents_used"] = n_prec
-
     pr, pr_err = (None, None)
     diff, diff_err = None, None
+    as_of_info = None
     if args.pr:
         pr, pr_err = fetch_pr(args.pr)
-        if pr is not None:
+        if pr is not None and args.as_of:
+            pr, pr_err, diff, diff_err, as_of_info = pr_as_of(
+                args.pr, pr, args.as_of)
+        elif pr is not None:
             diff, diff_err = fetch_pr_diff(args.pr)
     if diff is not None:
         change_text, change_stats = render_diff(diff)
@@ -1267,7 +1367,12 @@ def evaluate(args):
         parts.append(arts_text)
     evidence_text = "\n".join(parts)
 
-    facts = compute_facts(parsed, args.pr, pr, pr_err)
+    not_opened = (as_of_info or {}).get("as_of_status") == "not_opened"
+    facts = compute_facts(parsed, None if not_opened else args.pr, pr, pr_err)
+    if as_of_info is not None:
+        facts.update(as_of_info)
+    if not_opened:
+        facts["pr_error"] = pr_err
     items_by_id = {it["id"]: it for it in parsed["items"]}
     result["evidence_stats"] = {
         "items_total": len(parsed["items"]), "items_kept": len(kept),
@@ -1282,9 +1387,10 @@ def evaluate(args):
     }
     result["facts"] = {k: v for k, v in facts.items() if not k.startswith("_")}
 
-    prompt = build_prompt(task_text, render_pr(args.pr, pr, pr_err), facts,
+    prompt = build_prompt(task_text, render_pr(args.pr, pr, pr_err, args.as_of),
+                          facts,
                           evidence_text, last_text, rules_text,
-                          precedents_text, change_text)
+                          change_text)
     t0 = time.monotonic()
     out, err = run_judge(judge_cmd, prompt, JUDGE_TIMEOUT_S)
     result["judge_seconds"] = round(time.monotonic() - t0, 1)

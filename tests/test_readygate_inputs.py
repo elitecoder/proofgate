@@ -1,4 +1,4 @@
-"""Ready check: past decisions, THE CHANGE section, and whole-record facts."""
+"""Ready check: THE CHANGE section and whole-record facts."""
 import json
 
 from test_readygate_helpers import (
@@ -43,69 +43,6 @@ def _run(tmp_path, reply, extra=(), transcript=None, path_prefix=None):
 
 def _section(prompt, title, nxt):
     return prompt[prompt.index(title):prompt.index(nxt)]
-
-
-# --- past decisions ---------------------------------------------------------
-
-def _precedents(tmp_path, lines):
-    f = tmp_path / "decisions.jsonl"
-    f.write_text("\n".join(l if isinstance(l, str) else json.dumps(l) for l in lines))
-    return f
-
-
-def test_precedents_reach_the_prompt_after_the_rules(tmp_path):
-    rules = tmp_path / "rules.txt"
-    rules.write_text("Target the dev branch.")
-    prec = _precedents(tmp_path, [
-        {"outcome": "accepted", "summary": "Config rename, one run, no review."},
-        "not json",
-        {"outcome": "maybe", "summary": "bad outcome"},
-        {"outcome": "sent_back"},
-        {"summary": "no outcome"},
-        {"outcome": "sent_back", "summary": "Fix\nwithout a browser run."},
-    ])
-    r, res, prompt = _run(tmp_path, verdict(evidence=["E1"]),
-                          ["--rules", rules, "--precedents", prec])
-    assert r.returncode == 0, r.stdout + r.stderr
-    pos = [prompt.index(x) for x in (
-        "=== PULL REQUEST ===", "=== RULES THE PERSON GAVE ===",
-        "=== PAST DECISIONS BY THIS PERSON ===", "=== TASK ===")]
-    assert pos == sorted(pos)
-    sec = _section(prompt, "=== PAST DECISIONS", "=== TASK ===")
-    assert "ACCEPTED: Config rename, one run, no review." in sec
-    assert "SENT BACK: Fix without a browser run." in sec
-    assert "bad outcome" not in sec and "no outcome" not in sec
-    assert res["precedents_file"] == str(prec)
-    assert res["precedents_used"] == 2
-
-
-def test_precedents_follow_the_pr_section_without_rules(tmp_path):
-    prec = _precedents(tmp_path, [{"outcome": "accepted", "summary": "ok"}])
-    _, _, prompt = _run(tmp_path, verdict(evidence=["E1"]), ["--precedents", prec])
-    assert "RULES THE PERSON GAVE" not in prompt
-    pos = [prompt.index(x) for x in ("=== PULL REQUEST ===",
-                                     "=== PAST DECISIONS BY THIS PERSON ===",
-                                     "=== TASK ===")]
-    assert pos == sorted(pos)
-
-
-def test_precedents_are_clipped_keeping_the_first_lines(tmp_path):
-    lines = [{"outcome": "accepted", "summary": "N%03d " % i + "s" * 900}
-             for i in range(100)]
-    prec = _precedents(tmp_path, lines)
-    _, res, prompt = _run(tmp_path, verdict(evidence=["E1"]), ["--precedents", prec])
-    sec = _section(prompt, "=== PAST DECISIONS", "=== TASK ===")
-    assert "s" * 501 not in sec, "a summary was not clipped to 500 chars"
-    assert "N000" in sec and "N099" not in sec
-    assert len(sec) <= 30000 + 100
-    assert 0 < res["precedents_used"] < 100
-    assert sec.count("ACCEPTED: ") == res["precedents_used"]
-
-
-def test_no_precedents_section_without_the_flag(tmp_path):
-    _, res, prompt = _run(tmp_path, verdict(evidence=["E1"]))
-    assert "PAST DECISIONS" not in prompt
-    assert res["precedents_file"] is None and res["precedents_used"] == 0
 
 
 # --- THE CHANGE -------------------------------------------------------------
@@ -279,9 +216,6 @@ def test_proof_citing_a_seen_run_is_valid_even_when_not_shown():
 def test_prompt_round_five_sentences():
     p = rc.READY_PROMPT
     for needle in [
-        "Quote the rule in one line when you use it. If past decisions by this person are given, use them to set the bar.",
-        "When they accepted similar work with similar proof and review, do not ask for more than they did.",
-        "When they sent similar work back, check this work for the same gap first and name it if it is there. Rules still win over past decisions.",
         "5. FIT. Read THE CHANGE section: judge what was actually changed, not what the agent says it changed. The change does what was asked,",
         "Use independent_reviews_seen in the mechanical facts: a review listed there happened, even if its text is not in the evidence.",
         "real_runs_seen in the mechanical facts lists runs that happened, even if their output is not in the evidence. Ask for the output only when you cannot tell what a listed run proved.",

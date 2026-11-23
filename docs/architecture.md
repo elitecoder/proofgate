@@ -160,7 +160,7 @@ It's a standalone command. It isn't wired to any hook, and nothing runs it for y
 
 ```
 pg-ready --transcript <session.jsonl> [--pr <PR URL>] [--repo-dir <git dir>]
-         [--artifacts <dir> ...] [--rules <file> ...] [--precedents <file>]
+         [--as-of <ISO 8601 time>] [--artifacts <dir> ...] [--rules <file> ...]
          [--out <file.json>] [--json] [--judge-cmd "<cmd>"] [--max-chars N]
 ```
 
@@ -183,6 +183,29 @@ ready.
   comments, merge state). The PR comes first in the prompt, ahead of the task, and
   the judge rules on that PR only, not on other work the session did. If `gh` fails,
   the check goes on without the PR and records the error.
+- From `--as-of <time>` (only with `--pr`; without it, it's a usage error that exits
+  `2`): the PR as it stood at that time, for replaying a past session. Everything goes
+  through `gh`, and any failure degrades the way a `gh pr view` failure does, with
+  the error in the facts.
+  - Commits, reviews, and comments dated after the time are left out. The as-of head
+    is the last commit at or before the time. With no commit by then, the PR didn't
+    exist yet, so the check goes on without PR data and records `as_of_status:
+    not_opened`.
+  - Checks come from `gh api repos/{owner}/{repo}/commits/{sha}/check-runs --paginate`
+    for the as-of head. A run that completed by the time keeps its result, a run that
+    started but hadn't completed counts as pending, and a run that started later is
+    left out. Then the usual latest-run-per-name logic applies.
+  - The change comes from `gh api repos/{owner}/{repo}/compare/{base}...{sha}`, with
+    the same clipping as `gh pr diff` and the same fallback to the session's edits.
+    Its file list replaces the PR's current one.
+  - `mergeable`, `mergeStateStatus`, and `reviewDecision` can't be known for a past
+    moment, so they're null and `merge_state_unknown` is true. The conflict floor and
+    `awaiting_approval_only` read null as unknown, never as a conflict or a failure,
+    and the judge rates mechanical on the check results alone.
+  - The title and body are the current ones, and the prompt labels the body as
+    possibly newer than the as-of time.
+  - The facts record `as_of`, `as_of_head`, and `as_of_counts` (commits, reviews,
+    comments, and check runs kept and dropped).
 - From each `--artifacts` dir: the file names, plus the tail of up to five `.md` files,
   newest first.
 - From each `--rules` file: your standing rules in plain text, such as which branch
@@ -191,15 +214,6 @@ ready.
   characters per file and 30,000 in all. The judge counts them as part of the bar: a
   testing rule belongs to proof, and a target or scope rule belongs to fit. The result
   JSON lists the files in `rules_files`. With no `--rules`, the section is left out.
-- From `--precedents`: a JSON-lines file of your past decisions, one
-  `{"outcome": "accepted" | "sent_back", "summary": "..."}` per line. Lines that don't
-  parse or lack either field are skipped. They go under
-  `=== PAST DECISIONS BY THIS PERSON ===`, after the rules (or after the PR when there
-  are no rules), as `ACCEPTED: ...` or `SENT BACK: ...`, with each summary clipped to
-  500 characters and the section to 30,000, keeping the first lines. The judge uses
-  them to set the bar: it doesn't ask for more than you accepted for similar work, and
-  it checks first for the gap you sent similar work back for. Rules win over past
-  decisions. The result JSON records `precedents_file` and `precedents_used`.
 - The change itself, under `=== THE CHANGE ===`, after the task and before the
   mechanical facts. With `--pr` and a working `gh`, it's `gh pr diff`, clipped to
   40,000 characters by whole file sections in order, with a count of the files cut.
@@ -240,7 +254,7 @@ ready.
   uses.
 
 **The five checks.** The judge (default
-`claude -p --model sonnet --setting-sources '' --strict-mcp-config --no-session-persistence --disable-slash-commands --tools ''`,
+`claude -p --model opus --setting-sources '' --strict-mcp-config --no-session-persistence --disable-slash-commands --tools ''`,
 or `ready_judge_cmd` in `config.json`, or `--judge-cmd`; 240-second timeout) rules
 on five checks:
 
