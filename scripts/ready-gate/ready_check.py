@@ -1346,7 +1346,7 @@ def decide(verdict, facts, items_by_id, shown_ids, scope, doc_text):
     step_by_code = False
     model = verdict["status"]
     next_step, also_open = verdict["next_step"], list(verdict["also_open"])
-    if model == "needs_you" and verdict["question"]:
+    if model == "needs_you" and verdict["question"] and not text_only:
         status = "needs_you"
     elif steps:
         status = "not_yet"
@@ -1354,7 +1354,11 @@ def decide(verdict, facts, items_by_id, shown_ids, scope, doc_text):
             overrides.append({"rule": "ready_with_blockers",
                               "detail": "the judge said ready, but code found: %s"
                               % ", ".join(blockers)})
-        if model == "needs_you":
+        if model == "needs_you" and verdict["question"]:
+            overrides.append({"rule": "question_after_text_step",
+                              "detail": "the judge asked the person a question, but a text "
+                                        "fix the agent can make comes first; the question is kept"})
+        elif model == "needs_you":
             overrides.append({"rule": "needs_you_without_question",
                               "detail": "the judge chose needs_you but asked no question"})
         if model == "ready" or next_step is None:

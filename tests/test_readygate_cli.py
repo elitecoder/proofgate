@@ -190,12 +190,29 @@ def test_blocker_order_and_also_open(tmp_path):
 
 def test_needs_you_with_a_question_stays(tmp_path):
     r, res = _run(tmp_path, verdict(status="needs_you", question="Ship behind a flag?",
-                                    gaps=[gap("x", documented=False)]))
+                                    gaps=[gap("x", defeats=True, documented=True)]))
     assert r.returncode == 3
     assert res["status"] == "needs_you"
-    assert res["blockers"] == ["undocumented_gaps"]
+    assert res["blockers"] == ["defeating_gap"]
     assert r.stdout.splitlines() == ["Needs a person.",
                                      "Question: Ship behind a flag?"]
+
+
+def test_needs_you_with_a_question_and_no_blocker_stays(tmp_path):
+    r, res = _run(tmp_path, verdict(status="needs_you", question="Ship behind a flag?"))
+    assert r.returncode == 3
+    assert res["status"] == "needs_you" and res["blockers"] == []
+
+
+def test_question_waits_behind_a_text_fix(tmp_path):
+    r, res = _run(tmp_path, verdict(status="needs_you", question="Ship behind a flag?",
+                                    gaps=[gap("x", documented=False)]))
+    assert r.returncode == 1
+    assert res["status"] == "not_yet" and res["text_only"] is True
+    assert res["blockers"] == ["undocumented_gaps"]
+    assert res["question"] == "Ship behind a flag?"
+    assert res["next_step_by_code"] is True
+    assert "question_after_text_step" in [o["rule"] for o in res["overrides"]]
 
 
 def test_needs_you_without_a_question_is_not_yet(tmp_path):
