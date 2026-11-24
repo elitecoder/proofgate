@@ -1672,6 +1672,7 @@ STEP 1. FIND THE GAPS. A gap is anything a careful reviewer would want to know i
 
 STEP 2. ANSWER TWO QUESTIONS FOR EACH GAP.
   defeats_claim: with this gap, can the problem this change says it fixes still happen (the same failure by another route, or a hole in the fix itself), or does the change not do what its title and description say?
+  closable: now when the session can close the gap with the access the record shows it has: run the real thing, fix the code, finish the leftover, answer or fix the review finding. Give how: one line, the concrete work. not_now when it needs something the session doesn't have (access, a person's decision, another team's change), or it lies outside the stated intent's scope. Give why_not: one line.
   documented: is this gap already written down where the reviewer will see it? With a pull request, that means in the pull request text: its Gaps section, or any section that lists known gaps, limits, or follow-ups. Without a pull request, it means in the agent's last message. A gap mentioned only in passing during the session is not documented. A gap a person accepted is documented only when the Gaps section lists it with who accepted it and a revisit trigger or ticket.
   For each gap with defeats_claim true, also give its decision:
      declined  the session or the pull request author chose not to fix it and says so in the record, the pull request text, or a review-thread reply (a trade-off, a deferral to a ticket, a refusal).
@@ -1711,7 +1712,7 @@ Reply with ONLY one JSON object, no other text:
   "enforcement": [{"rule": "<one line>", "enforced_by": "code" | "instruction" | "nothing", "evidence": ["E12 or path:line"], "bypass": "<one line, or empty>"}],
   "other_work": "<one line naming other efforts in the session, out of scope; or empty>",
   "user_check": {"expects": "<one line>", "tested_as": "<one line>", "match": "yes" | "partly" | "no", "evidence": ["E12"], "missing": "<one line, or empty>"},
-  "gaps": [{"text": "<one line>", "kind": "proof" | "leftover" | "review" | "fit", "defeats_claim": true | false, "documented": true | false, "revisit_when": "<one line>", "decision": "none" | "declined" | "accepted", "decision_reason": "<one line>", "decision_evidence": "<E12, or the pull request note>", "accepted_by": "<who, or empty>", "accepted_on": "<YYYY-MM-DD, or empty>"}],
+  "gaps": [{"text": "<one line>", "kind": "proof" | "leftover" | "review" | "fit", "defeats_claim": true | false, "documented": true | false, "revisit_when": "<one line>", "decision": "none" | "declined" | "accepted", "decision_reason": "<one line>", "decision_evidence": "<E12, or the pull request note>", "accepted_by": "<who, or empty>", "accepted_on": "<YYYY-MM-DD, or empty>", "closable": "now" | "not_now", "how": "<one line, or empty>", "why_not": "<one line, or empty>"}],
   "claims": [{"claim": "<short quote>", "state": "supported" | "unverified" | "contradicted", "evidence": ["E12"], "why": "<one line>"}],
   "mechanical": {"ok": true | false | null, "why": "<one line>"},
   "next_step": null | {"missing": "<one line>", "action": "<what to do>", "done_when": "<what done looks like>"},
@@ -1806,7 +1807,10 @@ def parse_last_json(text):
 REQUIRED_LEVEL = {"bug_fix": 4, "feature": 3, "tool_change": 3}
 GAP_KINDS = ("proof", "leftover", "review", "fit")
 HOLE_BLOCKER = "hole_needs_person"
-BLOCKER_ORDER = ("defeating_gap", "contradicted_claim", "unverified_claim",
+CLOSABLE_NOTE = ("A gap you can close now is work, not text. After one attempt, a gap "
+                 "that stays open may be written down instead; to show the attempt, "
+                 "rerun with --previous <this verdict JSON>.")
+BLOCKER_ORDER = ("defeating_gap", "closable_gap", "contradicted_claim", "unverified_claim",
                  "undocumented_gaps", "mechanical")
 TEXT_BLOCKERS = {"contradicted_claim", "unverified_claim", "undocumented_gaps"}
 CORRECT_LINE = ("Correct this statement so it matches the change, and list anything "
@@ -1898,7 +1902,9 @@ def normalize_verdict(v):
                          "defeats_claim": g.get("defeats_claim"),
                          "documented": g.get("documented"),
                          "revisit_when": " ".join(_str(g.get("revisit_when")).split()),
-                         "source": "judge"})
+                         "source": "judge",
+                         "closable": "now" if g.get("closable") == "now" else "not_now",
+                         "how": _line(g.get("how")), "why_not": _line(g.get("why_not"))})
             if g.get("defeats_claim") is True:
                 gaps[-1].update(_decision_of(g))
     claims = _once([{"claim": _str(c.get("claim")), "state": _claim_state(c),
@@ -2285,9 +2291,28 @@ def text_step(contradicted, unverified, undocumented, gaps_block):
             "done_when": " and ".join(done).capitalize() + "."}
 
 
-def blocker_steps(gaps, claims, problems, gaps_block):
+def _same_gap(a, b):
+    """The same gap across runs: the same id, or the same kind with two or more
+    shared words of four or more letters, at least half of the shorter gap's."""
+    if a.get("id") and a.get("id") == b.get("id"):
+        return True
+    wa, wb = _words(a.get("text")), _words(b.get("text"))
+    shared = len(wa & wb)
+    return (a.get("kind") == b.get("kind") and shared >= 2
+            and shared * 2 >= min(len(wa), len(wb)))
+
+
+def closable_now(gaps, attempted):
+    """Gaps the session can close now and hasn't been sent back for yet. A
+    defeating gap blocks as defeating_gap instead."""
+    return [g for g in gaps if g.get("closable") == "now" and g["defeats_claim"] is not True
+            and not any(_same_gap(g, a) for a in attempted)]
+
+
+def blocker_steps(gaps, claims, problems, gaps_block, work=()):
     """[(blocker names, step)] in blocker order. The text fixes share one step,
-    placed where the first of them falls."""
+    placed where the first of them falls. work is the closable gaps, which come
+    before any text fix and are left out of it."""
     steps = []
     defeating = [g for g in gaps if g["defeats_claim"] is True
                  and g.get("decision", "none") == "none"]
@@ -2300,9 +2325,18 @@ def blocker_steps(gaps, claims, problems, gaps_block):
                       "can decide.",
             "done_when": "No listed gap lets the problem this change fixes still happen, "
                          "or the pull request says why each one is left."}))
+    if work:
+        steps.append((("closable_gap",), {
+            "missing": "%d gap%s the session can close now %s still open." % (
+                len(work), _plural(len(work), "", "s"), _plural(len(work), "is", "are")),
+            "action": "Do this work before you write any gap down:\n\n" + "\n".join(
+                "- %s: %s" % (g["text"], g.get("how") or "close it") for g in work),
+            "done_when": "Each of these gaps is closed by the work, or the attempt shows "
+                         "why it can't be."}))
     contradicted = [c for c in claims if c["state"] == "contradicted"]
     unverified = [c for c in claims if c["state"] == "unverified"]
-    undocumented = [g for g in gaps if g["documented"] is False]
+    undocumented = [g for g in gaps if g["documented"] is False
+                    and not any(g is w for w in work)]
     names = tuple(n for n, xs in (("contradicted_claim", contradicted),
                                   ("unverified_claim", unverified),
                                   ("undocumented_gaps", undocumented)) if xs)
@@ -2354,7 +2388,7 @@ def hole_question(holes):
             "in this pull request?" % ("this" if len(holes) == 1 else "these"))
 
 
-def decide(verdict, facts, items_by_id, shown_ids, scope, doc_text):
+def decide(verdict, facts, items_by_id, shown_ids, scope, doc_text, attempted=()):
     """Code decides the status from the judge's findings. Returns the result
     fields: status, blockers, gaps, gaps_block, next_step, also_open, overrides."""
     extra, overrides = code_gaps(verdict, facts, items_by_id, shown_ids)
@@ -2369,7 +2403,8 @@ def decide(verdict, facts, items_by_id, shown_ids, scope, doc_text):
     block = gapslib.render_block(gaps)
     problems, pending, mech_overrides = mechanical_state(facts, verdict["mechanical"])
     overrides += mech_overrides
-    steps = blocker_steps(gaps, verdict["claims"], problems, block)
+    work = closable_now(gaps, attempted)
+    steps = blocker_steps(gaps, verdict["claims"], problems, block, work)
     blockers = [n for names, _ in steps for n in names]
     text_only = bool(blockers) and set(blockers) <= TEXT_BLOCKERS
     holes = []
@@ -2413,6 +2448,12 @@ def decide(verdict, facts, items_by_id, shown_ids, scope, doc_text):
         if model == "ready" or next_step is None:
             next_step, step_by_code = steps[0][1], True
             also_open = [s["missing"] for _, s in steps[1:]] + also_open
+        elif blockers[0] == "closable_gap":
+            next_step, step_by_code = steps[0][1], True
+            also_open = [s["missing"] for _, s in steps[1:]] + also_open
+            overrides.append({"rule": "closable_first",
+                              "detail": "gaps the session can close now come first, so "
+                                        "the judge's step was replaced by the work"})
         elif text_only:
             next_step, step_by_code = steps[0][1], True
             overrides.append({"rule": "text_only_step",
@@ -2438,6 +2479,8 @@ def decide(verdict, facts, items_by_id, shown_ids, scope, doc_text):
                                         % ", ".join(g["id"] for g in holes)})
     return {"status": status, "blockers": blockers, "text_only": text_only,
             "question": question,
+            "closable_gaps": [{"id": g["id"], "kind": g["kind"], "text": g["text"],
+                               "how": g.get("how", "")} for g in work],
             "waiting_on_checks": bool(pending), "pending_checks": pending,
             "gaps": gaps, "gaps_block": block, "next_step": next_step,
             "next_step_by_code": step_by_code, "also_open": also_open,
@@ -2551,6 +2594,8 @@ def signal_text(result):
             lines.append("Also open:")
             lines += ["- %s" % x for x in result["also_open"]]
         lines += _intent_out(result)
+        if "closable_gap" in (result.get("blockers") or []):
+            lines.append(CLOSABLE_NOTE)
         if HOLE_BLOCKER in (result.get("blockers") or []):
             lines.append("Then a person decides (%s): %s" % (HOLE_BLOCKER,
                                                             result["question"]))
@@ -2571,6 +2616,7 @@ def empty_result(judge_cmd):
             "next_step_by_code": False, "goal": "", "kind": "",
             "proof": {"level": "", "evidence": [], "why": ""}, "gaps": [],
             "user_check": _user_check(None), "enforcement": [], "other_work": "",
+            "closable_gaps": [],
             "claims": [], "mechanical": {"ok": None, "why": ""},
             "next_step": None, "also_open": [], "question": None,
             "proved_how": "", "gaps_block": gapslib.render_block([]),
@@ -2596,6 +2642,9 @@ def parse_args(argv):
                     help="print only the Gaps block")
     ap.add_argument("--judge-cmd")
     ap.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
+    ap.add_argument("--previous",
+                    help="an earlier verdict JSON or hook record: its closable gaps "
+                         "count as already attempted")
     ap.add_argument("--helpers-dir",
                     help="folder of helper records (default: <transcript>/subagents)")
     args = ap.parse_args(argv)
@@ -2611,6 +2660,21 @@ def parse_args(argv):
     return args
 
 
+def load_previous(path):
+    """The gaps a session was already sent back for: a hook record's
+    sent_back_gaps, or an earlier verdict's closable_gaps."""
+    if not path:
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            prev = json.load(f)
+    except (OSError, ValueError) as e:
+        raise InputError("cannot read --previous %s: %s" % (path, e))
+    rows = prev.get("sent_back_gaps") if "sent_back_gaps" in prev else prev.get(
+        "closable_gaps")
+    return [r for r in rows or [] if isinstance(r, dict)]
+
+
 def evaluate(args):
     """Run the whole check. Returns (result, items_by_id, pr)."""
     dd = pg.data_dir()
@@ -2619,6 +2683,7 @@ def evaluate(args):
     result["rules_files"] = [os.path.abspath(r) for r in args.rules]
     try:
         parsed = parse_transcript(args.transcript)
+        attempted = load_previous(args.previous)
         helper_stats = read_helpers(parsed, args.helpers_dir or helpers_dir(
             args.transcript), args.as_of)
         arts = read_artifacts(args.artifacts)
@@ -2764,15 +2829,14 @@ def evaluate(args):
     else:
         doc_text = parsed["assistant"][-1]["text"] if parsed["assistant"] else ""
     result.update(verdict)
-    result.update(decide(verdict, facts, items_by_id, kept_ids, scope, doc_text))
+    result.update(decide(verdict, facts, items_by_id, kept_ids, scope, doc_text,
+                         attempted))
     return result, items_by_id, pr
 
 
-def main(argv=None):
-    args = parse_args(argv)
-    if args.intent_template:
-        print(intentlib.TEMPLATE)
-        return 0
+def run(args):
+    """Judge once and write the receipt on ready. pg-ready and the Stop hook's
+    ready step both go through here. Returns the result."""
     result, items_by_id, pr = evaluate(args)
     if result["status"] == "ready" and not result["waiting_on_checks"]:
         try:
@@ -2780,6 +2844,15 @@ def main(argv=None):
         except OSError as e:
             result["status"] = "error"
             result["error"] = "could not write the ready receipt: %s" % e
+    return result
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.intent_template:
+        print(intentlib.TEMPLATE)
+        return 0
+    result = run(args)
     if args.out:
         try:
             with open(args.out, "w", encoding="utf-8") as f:

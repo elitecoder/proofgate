@@ -64,6 +64,17 @@ All notable changes to proofgate are documented here. Format follows
 - The judge counts a successful check on the head commit as support for a claim
   that a suite, lint, or build passes, when the check names that suite. The facts
   name that commit in `checks.head`.
+- **The `Stop` hook can run the ready check.** A new `ready_gate` setting (`off` by
+  default, `watch`, or `on`) runs `pg-ready` on the session's pull request at each
+  stop, skips when nothing changed, and writes a versioned record per session under
+  `ready/` in the data directory, with a pointer per PR. `on` sends the session back
+  for work it can do, sends it back once per head commit to wait on running checks,
+  and stops at 6 send-backs a session or the shared per-turn cap. Any error lets the
+  session stop. The `Stop` hook's timeout is now 480 seconds.
+- **Fix first, write down second.** Each gap now says whether the session can close
+  it now (`closable`). Such a gap raises `closable_gap`, which comes before any text
+  fix, until the session has been sent back for it once. `pg-ready --previous
+  <verdict or record>` tells the judge that attempt was made.
 - A declined hole that is written in the PR with a ticket or revisit trigger, and
   that no PR claim contradicts, merges as a written gap without the person.
   `hole_needs_person` is raised only for a hole that isn't on record or that a claim

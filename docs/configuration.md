@@ -17,6 +17,7 @@ in it survives plugin updates.
   },
   "llm_judge_cmd": "claude -p --model haiku --setting-sources '' --strict-mcp-config --no-session-persistence --disable-slash-commands --tools ''",
   "ready_judge_cmd": "claude -p --model opus --setting-sources '' --strict-mcp-config --no-session-persistence --disable-slash-commands --tools ''",
+  "ready_gate": "off",
   "notify_heads": ["notify-send", "terminal-notifier"],
   "notify_window_seconds": 300,
   "scope_budget": [50, 150]
@@ -85,7 +86,17 @@ Other behavior to know:
 
 ## The ready check (pg-ready)
 
-`pg-ready` is a command you run yourself; no hook runs it. `ready_judge_cmd` is the
+`pg-ready` is a command you run yourself, and the `Stop` hook runs it too when you set
+`ready_gate`:
+
+- `off` (the default): the hook doesn't run it, and behaves as it always has.
+- `watch`: at each stop, the hook judges the session's pull request and writes a
+  record under `ready/` in the data directory. It never keeps the session going.
+- `on`: as `watch`, and when the work isn't done and the rest is the agent's to do,
+  it sends the session back with the next step, at most 6 times a session.
+
+See [the ready step](architecture.md#the-ready-step-in-the-stop-hook) for how it
+finds the PR, the caps, and the record's schema. `ready_judge_cmd` is the
 shell command it pipes its prompt into. The `--judge-cmd` flag wins over this key,
 and with neither set, the check uses the default shown above: opus with your
 normal sign-in and no settings, plugins, MCP servers, slash commands, or tools. The
@@ -214,7 +225,9 @@ turn one off, remove its entry from `hooks/hooks.json` in your checkout.
 
 Every hook fails open. Any internal error exits without output, and the session
 carries on as if proofgate weren't installed. The only deliberate non-zero exit is
-`agent-file-lint`'s exit 2, which is feedback to the agent, not a wedge. A broken
+`agent-file-lint`'s exit 2, which is feedback to the agent, not a wedge. The ready
+step in the `Stop` hook follows the same rule: any error lets the session stop, and
+its record carries the error. A broken
 safety layer must never be the reason a command can't run or a session can't stop.
 
 ## Uninstall

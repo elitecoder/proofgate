@@ -157,7 +157,8 @@ exact `pg-grant` invocation a human must run.
 `bin/pg-ready` (`scripts/ready-gate/ready_check.py`) answers a different question
 from the Stop gate: is this work merge-ready, and if not, what's the one next step?
 A model finds the gaps and checks the claims; code decides the status. It's a
-standalone command. It isn't wired to any hook, and nothing runs it for you.
+standalone command, and the `Stop` hook can also run it when you turn on
+`ready_gate` (see [The ready step in the Stop hook](#the-ready-step-in-the-stop-hook)).
 
 ```
 pg-ready --transcript <session.jsonl> [--pr <PR URL>] [--repo-dir <git dir>]
@@ -382,6 +383,22 @@ reports findings:
   works doesn't.
 - `proof` (level, cited evidence), `mechanical`, `kind`, `goal`, and a suggested
   status, next step, or question.
+
+**Fix first, write down second.** For each gap, the judge says whether it's
+`closable`: `now` when the session can close it with the access the record shows
+(run the real thing, fix the code, finish the leftover, answer or fix the review
+finding), with `how`; or `not_now` when it needs something the session doesn't have,
+or lies outside the stated intent's scope, with `why_not`. A missing value reads as
+`not_now`. A gap that's `now` and doesn't defeat the claim is work: it raises
+`closable_gap`, which comes before any text fix (code's step replaces the judge's
+own, recorded as `closable_first`), and it's left out of the text step
+even when it's written down. `text_only` is false while one remains. After the
+session has been sent back for it once, the gap follows the usual rules. The
+result's `closable_gaps` lists them. Across runs, a gap counts as the same when it
+has the same id, or the same kind and two or more shared words of four or more
+letters, at least half of the shorter gap's; a gap reworded with few shared words is
+missed and counts as new. Outside the hook, pass the earlier verdict JSON (or a hook
+record) with `--previous <file>` to show the attempt was made.
 
 **Code decides the status.** From those findings, code computes `blockers`, in this
 order:
@@ -656,6 +673,65 @@ record. So the session writes an Intent block before it changes anything (the
   were not written down." It's a text fix like any undocumented gap, and the text step
   prints the empty Intent block after the Gaps block. It stops once the gap's id or an
   Intent block is in the PR text. Without a PR, there's no such gap.
+
+### The ready step in the Stop hook
+
+With `ready_gate` set to `watch` or `on` in `config.json`, the `Stop` hook also runs
+the ready check (`scripts/ready-gate/ready_hook.py`), through `pg-ready`'s own code
+path (`ready_check.run`). With `off`, the default, the hook does exactly what it did
+before. The step runs after the claims check. A stop the claims check blocks doesn't
+run it, and the two share the claims check's block count, so together they block at
+most twice in a turn. The `Stop` hook's timeout is 480 seconds, enough for a judge
+call (240 seconds) and its `gh` reads.
+
+1. **Find the pull request.** The open PR of the checkout's current branch (`gh pr
+   view` in the hook's `cwd`). Otherwise, the one PR whose URL `gh pr create` printed
+   in the session. With no PR, or two or more opened PRs and no branch PR, the step
+   does nothing.
+2. **Skip when nothing changed.** The record keeps a fingerprint of the transcript's
+   tool calls and edits, the PR's head commit, and its body. When they match the last
+   verdict's, the step returns at once.
+3. **Judge**, with `ready_judge_cmd`, passing the record as `--previous` once the
+   session has been sent back for a gap it could close.
+4. **Route.**
+   - `ready` lets the session stop; the usual receipt is written.
+   - `needs_you`, or `not_yet` with only a person's call left, lets it stop and shows
+     the question in a `systemMessage`.
+   - `not_yet` with work the agent can do (a defeating gap nobody decided, a gap it
+     can close now, a text fix, a failing check, or the judge's own step) sends it
+     back with the next step, in `on` mode.
+   - When the only reason left is that checks are running, or the head was pushed in
+     the last 600 seconds and no review has posted, `on` mode sends the session back
+     once per head commit to run `gh pr checks <url> --watch --interval 30` under a
+     600-second timeout and stop again. If checks are still pending after that wait,
+     the session stops and the record says `waiting`.
+   - `watch` never sends a session back. It records `would_send_back`, and
+     `wait_due` when a wait was due.
+5. **Caps.** At most 6 send-backs per session, plus the shared per-turn cap. When a
+   cap ends the loop, the record's `cap` says `session` or `turn`.
+6. **Fail open.** This step is advisory help for the session, not an enforcement
+   gate. Any error (no `gh`, a `gh` failure, a judge failure or timeout) lets the
+   session stop, and the record carries the error.
+
+**The record.** One file per session, `<data>/ready/sessions/<session id>.json`, and a
+pointer per pull request, `<data>/ready/prs/<PR key>.json` (`schema`, `pr`,
+`session_id`, `record`, `time`), where the PR key is the receipt key: the URL without
+its scheme, made path-safe. The record is what other tools read; its schema is
+version 1:
+
+| Field | What it holds |
+|---|---|
+| `schema` | `1` |
+| `session_id`, `transcript`, `pr`, `time`, `mode` | Which session, which PR, when, and `watch` or `on` |
+| `status`, `blockers`, `question`, `next_step` | The verdict; `next_step` is the text the session is sent back with |
+| `user_check` | What a user expects, what was tested, and whether they match |
+| `gaps` | Each gap's `id`, `kind`, `text`, `documented`, and `closable` |
+| `closable_gaps` | The gaps the session can close now and hasn't been sent back for |
+| `sent_back`, `sent_back_gaps` | How many times the hook sent this session back, and the gaps it was sent back for |
+| `waits`, `wait_due` | The head commits it waited on, and whether a wait was due this time |
+| `action` | `sent_back`, `wait_sent`, `would_send_back`, `waiting`, or `stopped` |
+| `cap` | `session`, `turn`, or null |
+| `fingerprint`, `error` | The state the verdict judged, and any error |
 
 ### Tracking gaps with pg-gaps
 

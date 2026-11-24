@@ -237,8 +237,10 @@ condition, a GitHub issue when possible, and a line in the pull request's Gaps b
 when there is one. `pg-ready` holds back work whose gaps aren't written down and
 prints the Gaps block to paste, and `pg-gaps` lists the gaps that merged and are
 still open. The Stop gate doesn't police deferrals: it blocks only unsupported push,
-send, test-pass, and deploy claims. `/defer` is model-followed, and `pg-ready` runs
-only when you run it.
+send, test-pass, and deploy claims. `/defer` is model-followed. `pg-ready` runs when you run
+it, or at each stop when `ready_gate` is `watch` or `on`; in `on` mode it sends the
+session back for a gap it can close before it lets the session write the gap down.
+It fails open, so it's help for the session, not an enforcement gate.
 
 ---
 

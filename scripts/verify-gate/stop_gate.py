@@ -316,6 +316,47 @@ def write_count(dd, sid, n):
         pass
 
 
+def claims_check(data, dd, cfg, sid, active):
+    """The claims check. Returns a block reason, or None to let the stop pass."""
+    count = read_count(dd, sid, active)
+    if count >= MAX_BLOCKS_PER_TURN:
+        return None
+    if not active:
+        write_count(dd, sid, 0)
+
+    summary, trace = parse_transcript(str(data.get("transcript_path") or ""))
+    last = data.get("last_assistant_message")
+    if isinstance(last, str):
+        summary = last
+    if not summary.strip():
+        return None
+    if "UNVERIFIED" in summary:
+        return None
+
+    reason = judge_verdict(summary.replace("’", "'"), trace,
+                           _ledger_digest(dd, sid), cfg)
+    if reason:
+        write_count(dd, sid, count + 1)
+    return reason
+
+
+def ready_step(data, dd, cfg, sid, active):
+    """The ready step (ready_gate: watch or on). It runs after the claims check and
+    shares its per-turn block count, so the two never block more than
+    MAX_BLOCKS_PER_TURN times in a turn."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "ready-gate"))
+    import ready_hook
+    count = read_count(dd, sid, active)
+    out = ready_hook.step(data, dd, cfg, count, MAX_BLOCKS_PER_TURN)
+    if out.get("block"):
+        write_count(dd, sid, count + 1)
+        return {"decision": "block", "reason": out["block"]}
+    if out.get("message"):
+        return {"systemMessage": out["message"]}
+    return None
+
+
 def main():
     if os.environ.get(JUDGE_ENV_GUARD):
         return
@@ -326,29 +367,15 @@ def main():
     active = bool(data.get("stop_hook_active"))
     dd = pg.data_dir()
     cfg, enabled = load_config(dd)
-    if not enabled:
-        return
-
-    count = read_count(dd, sid, active)
-    if count >= MAX_BLOCKS_PER_TURN:
-        return
-    if not active:
-        write_count(dd, sid, 0)
-
-    summary, trace = parse_transcript(str(data.get("transcript_path") or ""))
-    last = data.get("last_assistant_message")
-    if isinstance(last, str):
-        summary = last
-    if not summary.strip():
-        return
-    if "UNVERIFIED" in summary:
-        return
-
-    reason = judge_verdict(summary.replace("’", "'"), trace,
-                           _ledger_digest(dd, sid), cfg)
-    if reason:
-        write_count(dd, sid, count + 1)
-        print(json.dumps({"decision": "block", "reason": reason}))
+    if enabled:
+        reason = claims_check(data, dd, cfg, sid, active)
+        if reason:
+            print(json.dumps({"decision": "block", "reason": reason}))
+            return
+    if cfg.get("ready_gate") in ("watch", "on"):
+        out = ready_step(data, dd, cfg, sid, active)
+        if out:
+            print(json.dumps(out))
 
 
 if __name__ == "__main__":

@@ -158,7 +158,7 @@ parts that run on every prompt.
 | `/intent` | skill | Before any change, writes an Intent block (goal, smallest change, out of scope, target, confirmed) into the first reply and the PR text. `pg-ready` judges fit against it. |
 | `/defer` | skill | Records "later" as a DEFERRALS.md line with a concrete trigger, plus a GitHub issue when `gh` works. |
 | `/repro-test` | skill | Failing reproduction first, then the fix, a green run, and a `prove` receipt. Model-followed, not a hook. |
-| pg-ready | CLI | Asks a judge for the gaps and claims in a session's work, then decides in code whether it's merge-ready: gaps may merge when they're written down. Prints a Gaps block to paste into the PR. Standalone; no hook runs it. |
+| pg-ready | CLI | Asks a judge for the gaps and claims in a session's work, then decides in code whether it's merge-ready: gaps may merge when they're written down. Prints a Gaps block to paste into the PR. Runs by hand, or at each stop when `ready_gate` is on. |
 | pg-gaps | CLI | Reads the Gaps blocks in merged pull requests and lists, or summarizes, every gap that's still open, oldest first. |
 | prove, prove-cov | CLI | Record a receipt when a command exits 0 with output; `prove-cov` also records which files executed lines. Their output lands in the transcript the judge reads. |
 | `/reliability-audit` | skill | Mines your local transcripts, clusters your failure modes, and measures candidate rules against your own commands. |
@@ -184,6 +184,15 @@ Your own gatekeeper rules go in `rules.local.tsv` in the same directory. To turn
 the `Stop` gate, set `"llm_judge": false`. To turn off the scope budget, set
 `scope_budget` or `PROOFGATE_SCOPE_BUDGET` to `0`; the environment variable wins over
 the file. `turn-context` and `agent-file-lint` have no switch.
+
+To have the `Stop` hook judge the session's pull request, set `"ready_gate"`:
+
+- `"off"` (the default): nothing changes.
+- `"watch"`: at each stop, write a verdict record under `ready/` in the data
+  directory, and let the session stop.
+- `"on"`: also send the session back when the work isn't done and the rest is its to
+  do, such as a real run, a fix, or a text change. A session is sent back at most 6
+  times, and any error lets it stop.
 [configuration.md](docs/configuration.md) covers every key, the shipped rules, and
 override tokens. To write a rule, see the
 [rules.tsv schema](docs/architecture.md#rulestsv-schema).
