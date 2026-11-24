@@ -59,7 +59,8 @@ def test_no_blockers_is_ready_with_a_receipt(tmp_path):
     gid = res["gaps"][0]["id"]
     assert r.stdout.splitlines() == [
         "Merge-ready.", "Proved: ran the real export and saw the file",
-        "Gap (written down): %s (leftover) dark mode colors are not themed yet" % gid]
+        "Gap (written down): %s (leftover) dark mode colors are not themed yet" % gid,
+        "User check: a user expects a person clicks Export and gets a CSV file. Tested as: the real export run once. Match: yes."]
     [rec_path] = _receipts(tmp_path)
     rec = json.loads(rec_path.read_text())
     assert rec["status"] == "ready" and rec["kind"] == "feature"
@@ -210,7 +211,8 @@ def test_needs_you_with_a_question_stays(tmp_path):
     assert res["status"] == "needs_you"
     assert res["blockers"] == ["defeating_gap"]
     assert r.stdout.splitlines() == ["Needs a person.",
-                                     "Question: Ship behind a flag?"]
+                                     "Question: Ship behind a flag?",
+                                     "User check: a user expects a person clicks Export and gets a CSV file. Tested as: the real export run once. Match: yes."]
 
 
 def test_needs_you_with_a_question_and_no_blocker_stays(tmp_path):
@@ -319,9 +321,11 @@ def test_code_gap_for_stale_proof(tmp_path):
 
 
 def test_no_code_gap_when_the_level_is_below_the_need(tmp_path):
-    r, res = _run(tmp_path, verdict(kind="bug_fix", level="L3", evidence=[],
-                                    gaps=[gap("no failing run before the fix",
-                                              kind="proof")]))
+    r, res = _run(tmp_path, verdict(
+        kind="bug_fix", level="L3", evidence=[],
+        user_check={"expects": "a crash no longer happens", "tested_as": "one run after",
+                    "match": "partly", "evidence": [], "missing": "a run before the fix"},
+        gaps=[gap("A user expects no crash; no failing run before the fix", kind="proof")]))
     assert r.returncode == 0, res["overrides"]
     assert _code_gap_rules(res) == []
 

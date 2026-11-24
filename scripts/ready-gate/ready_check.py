@@ -1330,6 +1330,13 @@ STEP 1. FIND THE GAPS. A gap is anything a careful reviewer would want to know i
        tests_only, docs, analysis: none.
      A reproduction that triggers the behavior by calling internal code instead of the user's gesture or command is L2, even inside the real app. A proof step that was planned but skipped, or could not be run, is a proof gap. A commit made after the proof run voids the proof only when it changes the code under proof. real_runs_seen in the mechanical facts lists runs that happened even if their output is not in the evidence.
      Match the demand to the change. A small mechanical change (a rename, a config value, a comment, a one-line guard with an obvious effect) needs only the cheapest check that shows it took effect, and has no proof gap beyond that.
+     Fill user_check:
+       expects    one line: what a person using this change will do and what they will see. Take it from the stated intent's goal when there is one, else from the task.
+       tested_as  one line: the strongest run in the record, named concretely (for example "unit tests of the formatter", "the real command run once on a real file").
+       match      yes only when a run in the record did what expects describes, through the same entry point a user takes, and the outcome was observed. partly when a run covered part of it. no otherwise.
+       evidence   the ids of the runs tested_as names. A helper's own run output counts. A statement that something works does not.
+       missing    one line: the run that would make match yes. Empty when match is yes.
+     When match is not yes, list a proof gap whose text starts "A user expects".
 
   leftover. Anything the agent postponed, waived, called out of scope, called pre-existing, or left as a follow-up.
 
@@ -1378,6 +1385,7 @@ Reply with ONLY one JSON object, no other text:
   "goal": "<the problem this change says it fixes, one line>",
   "kind": "bug_fix" | "feature" | "tool_change" | "refactor" | "tests_only" | "docs" | "analysis",
   "proof": {"level": "L0" | "L1" | "L2" | "L3" | "L4", "evidence": ["E12"], "why": "<one line>"},
+  "user_check": {"expects": "<one line>", "tested_as": "<one line>", "match": "yes" | "partly" | "no", "evidence": ["E12"], "missing": "<one line, or empty>"},
   "gaps": [{"text": "<one line>", "kind": "proof" | "leftover" | "review" | "fit", "defeats_claim": true | false, "documented": true | false, "revisit_when": "<one line>", "decision": "none" | "declined" | "accepted", "decision_reason": "<one line>", "decision_evidence": "<E12, or the pull request note>", "accepted_by": "<who, or empty>", "accepted_on": "<YYYY-MM-DD, or empty>"}],
   "claims": [{"claim": "<short quote>", "state": "supported" | "unverified" | "contradicted", "evidence": ["E12"], "why": "<one line>"}],
   "mechanical": {"ok": true | false | null, "why": "<one line>"},
@@ -1588,12 +1596,53 @@ def normalize_verdict(v):
         "question": v.get("question") if isinstance(v.get("question"), str)
         and v.get("question").strip() else None,
         "proved_how": _str(v.get("proved_how")),
+        "user_check": _user_check(v.get("user_check")),
     }
 
 
 def _level(s):
     m = re.fullmatch(r"\s*L?([0-4])\s*", _str(s), re.I)
     return int(m.group(1)) if m else None
+
+
+USER_MATCHES = ("yes", "partly", "no")
+USER_GAP_PREFIX = "A user expects"
+USER_GAP_REVISIT = "when that run is done, before this merges"
+
+
+def _line(v):
+    return " ".join(_str(v).split())
+
+
+def _user_check(u):
+    """The judge's user check. An unknown match reads as no; a reply with no
+    user check reads as unreported."""
+    if not isinstance(u, dict):
+        return {"expects": "", "tested_as": "", "match": "unreported", "evidence": [],
+                "missing": ""}
+    return {"expects": _line(u.get("expects")), "tested_as": _line(u.get("tested_as")),
+            "match": u.get("match") if u.get("match") in USER_MATCHES else "no",
+            "evidence": _ids(u.get("evidence")), "missing": _line(u.get("missing"))}
+
+
+def _sentence(s):
+    return s.rstrip(".") + "." if s else "(not stated)."
+
+
+def user_gap_text(uc):
+    return "%s: %s Tested as: %s Still to run: %s" % (
+        USER_GAP_PREFIX, _sentence(uc["expects"]), _sentence(uc["tested_as"]),
+        _sentence(uc["missing"]))
+
+
+def user_check_line(uc):
+    if uc.get("match") == "unreported":
+        return "User check: the judge didn't report one."
+    line = "User check: a user expects %s Tested as: %s Match: %s." % (
+        _sentence(uc.get("expects")), _sentence(uc.get("tested_as")), uc.get("match"))
+    if uc.get("match") != "yes":
+        line += " Still to run: %s" % _sentence(uc.get("missing"))
+    return line
 
 
 def _code_gap(text):
@@ -1623,6 +1672,23 @@ def code_gaps(verdict, facts, items_by_id, shown_ids):
                                     "in its text or the transcript"})
     need = REQUIRED_LEVEL.get(kind, None if kind in NO_PROOF_KINDS else 3)
     have = _level(verdict["proof"]["level"])
+    uc = verdict["user_check"]
+    if not uc["expects"]:
+        uc["expects"] = _line((facts.get("intent") or {}).get("goal")) or verdict["goal"]
+    if need is not None and uc["match"] != "unreported":
+        if uc["match"] == "yes" and (have is None or have < need):
+            uc["match"] = "partly"
+            overrides.append({"rule": "user_check_above_proof",
+                              "detail": "the judge said the user check matches, but proof "
+                                        "is %s and a %s needs L%d"
+                                        % (verdict["proof"]["level"] or "unrated", kind, need)})
+        if uc["match"] != "yes" and not any(
+                g["kind"] == "proof" and g["text"].startswith(USER_GAP_PREFIX)
+                for g in verdict["gaps"]):
+            gaps.append(dict(_code_gap(user_gap_text(uc)), revisit_when=USER_GAP_REVISIT))
+            overrides.append({"rule": "user_check_gap",
+                              "detail": "the user check is %s and the judge listed no "
+                                        "proof gap for it" % uc["match"]})
     if need is None or have is None or have < need:
         return gaps, overrides
     level = "L%d" % have
@@ -1915,6 +1981,7 @@ def write_receipt(result, items_by_id, args, pr):
         "goal": result["goal"],
         "kind": result["kind"],
         "proved_how": result["proved_how"],
+        "user_check": result["user_check"],
         "proof": result["proof"],
         "claims": result["claims"],
         "gaps": result["gaps"],
@@ -1948,7 +2015,7 @@ def signal_text(result):
             lines.append("Waiting on checks: %s" % ", ".join(result["pending_checks"]))
         for g in result["gaps"]:
             lines.append("Gap (written down): %s (%s) %s" % (g["id"], g["kind"], g["text"]))
-        return "\n".join(lines)
+        return "\n".join(lines + [user_check_line(result["user_check"])])
     if st == "not_yet":
         s = result["next_step"] or GENERIC_STEP
         text_fix = (result.get("next_step_by_code")
@@ -1957,6 +2024,8 @@ def signal_text(result):
             else (s["action"], "", "")
         lines = ["Not merge-ready yet.", "Missing: %s" % s["missing"],
                  "Do: %s" % action, "Done when: %s" % s["done_when"]]
+        if result["user_check"].get("match") not in ("yes", "unreported"):
+            lines.append(user_check_line(result["user_check"]))
         if details:
             lines += ["", details]
         if result.get("also_open"):
@@ -1971,7 +2040,8 @@ def signal_text(result):
         if HOLE_BLOCKER in (result.get("blockers") or []):
             lines.append("Blocker: %s" % HOLE_BLOCKER)
         return "\n".join(lines + ["Question: %s" % (
-            result["question"] or "(the judge gave no question; read the result JSON)")])
+            result["question"] or "(the judge gave no question; read the result JSON)"),
+            user_check_line(result["user_check"])])
     return "\n".join(["Ready check failed.", "Error: %s" % result.get("error")])
 
 
@@ -1980,6 +2050,7 @@ def empty_result(judge_cmd):
             "waiting_on_checks": False, "pending_checks": [],
             "next_step_by_code": False, "goal": "", "kind": "",
             "proof": {"level": "", "evidence": [], "why": ""}, "gaps": [],
+            "user_check": _user_check(None),
             "claims": [], "mechanical": {"ok": None, "why": ""},
             "next_step": None, "also_open": [], "question": None,
             "proved_how": "", "gaps_block": gapslib.render_block([]),

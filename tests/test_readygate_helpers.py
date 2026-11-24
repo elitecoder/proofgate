@@ -91,6 +91,9 @@ def verdict(status="ready", kind="feature", evidence=("E2",), level="L3",
         "also_open": [],
         "question": None,
         "proved_how": "ran the real export and saw the file",
+        "user_check": {"expects": "a person clicks Export and gets a CSV file",
+                       "tested_as": "the real export run once", "match": "yes",
+                       "evidence": list(evidence), "missing": ""},
     }
     v.update(over)
     return v

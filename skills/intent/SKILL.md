@@ -28,6 +28,7 @@ Print the empty block with `pg-ready --intent-template`, then fill in every fiel
 
 - Mark `Confirmed: yes` only when the person confirmed the block in this session. Otherwise mark `Confirmed: assumed`.
 - Keep each field to one line.
+- Write the goal as what a person using the change will do and see. `pg-ready` reads it as the user's expectation and compares it with what was actually run.
 
 ## 3. Put it where reviewers read it
 

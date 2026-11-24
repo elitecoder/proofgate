@@ -50,6 +50,8 @@ Run the proof step with a one-line claim and the exact test command:
 
 If the prove helper is absent, rerun the exact test command and paste the full, unedited output.
 
+The repro test proves the fix at its layer. When the person reaches the bug through the app or a command, also run the fix that way once and show the outcome. `pg-ready` compares the strongest run with what the user expects, and lists a proof gap when they don't match.
+
 ## 7. Report
 
 End with: the clause→assertion table, the red output (trimmed to the failure), the green output, and the proof command used.

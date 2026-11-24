@@ -48,7 +48,8 @@ def test_a_declined_hole_with_nothing_else_asks_the_person(tmp_path):
         % (gid, QUESTION_END))
     assert res["next_step"] is None
     assert r.stdout.splitlines() == ["Needs a person.", "Blocker: hole_needs_person",
-                                     "Question: %s" % res["question"]]
+                                     "Question: %s" % res["question"],
+                                     rc.user_check_line(res["user_check"])]
 
 
 def test_a_declined_hole_waits_behind_the_agents_steps(tmp_path):

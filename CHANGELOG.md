@@ -64,6 +64,13 @@ All notable changes to proofgate are documented here. Format follows
 - The judge counts a successful check on the head commit as support for a claim
   that a suite, lint, or build passes, when the check names that suite. The facts
   name that commit in `checks.head`.
+- **Every verdict pins the user check.** The judge reports `user_check`: what a
+  person using the change expects, what was actually run, whether they match
+  (`yes`, `partly`, or `no`), and the run that's missing. When they don't match
+  and the judge lists no such gap, code adds a proof gap that says all three in
+  plain words. A `yes` with proof below the level the kind needs reads as
+  `partly`. The user check is in the verdict, the signal, and the receipt, and the
+  `/intent` and `/repro-test` skills say how it's read.
 - `pg-ready` no longer tells the judge that a helper's returned report is
   narration, no longer lists helpers whose record wasn't found in the prompt, and
   no longer says that a check that doesn't name a suite can't support a claim.

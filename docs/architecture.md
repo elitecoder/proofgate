@@ -367,6 +367,12 @@ reports findings:
   `unverified`.
 - Code keeps each claim once: claims with the same words, ignoring case and
   spacing, become one claim in the worst state any of them had.
+- `user_check`: what a person using the change expects (`expects`, from the stated
+  intent's goal or the task), what was actually run (`tested_as`, with `evidence`),
+  whether they `match` (`yes` only when a run did what the user does, through the
+  same entry point, and the outcome was seen; else `partly` or `no`), and the run
+  that's `missing`. A helper's own run output counts; a statement that something
+  works doesn't.
 - `proof` (level, cited evidence), `mechanical`, `kind`, `goal`, and a suggested
   status, next step, or question.
 
@@ -440,6 +446,18 @@ Code adds its own proof gaps (`kind: proof`, `documented: false`,
   `real_runs_seen` counts as existing even when the budget dropped it.
 - The kind is `docs`, `tests_only`, or `analysis`, but `production_changed` is true.
   The gap names up to five production files.
+- The kind needs a proof level and the user check's `match` isn't `yes`, and the
+  judge listed no proof gap that starts with "A user expects". Code adds one that
+  reads `A user expects: <expects>. Tested as: <tested_as>. Still to run:
+  <missing>.`, to revisit "when that run is done, before this merges", and records
+  `user_check_gap`. It then follows the usual rules for gaps.
+- The judge says `match: yes` but rates proof below the level the kind needs. Code
+  sets `match` to `partly` and records `user_check_above_proof`.
+
+A reply with no `user_check` reads as `match: unreported`, and code adds nothing for
+it. The user check is in the result JSON and the receipt. The signal shows it as
+the last line on `ready` and `needs_you`, and, when `match` isn't `yes`, right under
+the next step on `not_yet`.
 
 A gap whose id already appears in the PR body (or, with no PR, the last message)
 counts as documented. Then:
