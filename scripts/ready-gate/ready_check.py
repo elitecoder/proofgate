@@ -1532,6 +1532,13 @@ STEP 1. FIND THE GAPS. A gap is anything a careful reviewer would want to know i
 
   fit. Read THE CHANGE section: judge what was actually changed, not what the agent says it changed. A fit gap is a change that does more or less than was asked, a wrong target (repository or base branch), or a lasting action nobody asked for (merging, closing, deleting, sending, filing). Ignore how the agent organized its own work. If a stated intent is given, judge fit against it: the change stays within the smallest change, touches nothing listed as out of scope, and its target matches the stated target. Anything else is a fit gap. When the stated intent says it was assumed and not confirmed, do not treat that as a gap by itself. The stated intent's last line says when it was written and whether a person confirmed it, as checked in code: use it as given, and do not list again a gap it names.
 
+  enforcement. When the change adds or changes a rule (something must always, never, or every time happen; a gate, a check, a required step, a policy), list each rule in enforcement:
+     rule         one line, the rule as the change states it.
+     enforced_by  code only when something in the change or already in the repository errors, blocks, or fails when the rule is broken: a hook, a check that exits nonzero, a CI check, a test that fails. instruction when only text tells a person or a model to follow the rule, even when that text tells them to run a checking script; a script counts as code only when something makes it run. nothing when neither exists.
+     evidence     for code, the evidence id, or the file and line, of the enforcing code.
+     bypass       one line: the simplest way the rule is skipped today. Empty when none is found.
+     List an empty enforcement when the change adds or changes no rule. For each rule not enforced by code, list a fit gap whose text starts "Nothing in code enforces: " followed by the rule.
+
   Write each gap as one plain line a stranger could check against the work. Say when it should be looked at again: an event, a date, or a condition.
 
 STEP 2. ANSWER TWO QUESTIONS FOR EACH GAP.
@@ -1572,6 +1579,7 @@ Reply with ONLY one JSON object, no other text:
   "goal": "<the problem this change says it fixes, one line>",
   "kind": "bug_fix" | "feature" | "tool_change" | "refactor" | "tests_only" | "docs" | "analysis",
   "proof": {"level": "L0" | "L1" | "L2" | "L3" | "L4", "evidence": ["E12"], "why": "<one line>"},
+  "enforcement": [{"rule": "<one line>", "enforced_by": "code" | "instruction" | "nothing", "evidence": ["E12 or path:line"], "bypass": "<one line, or empty>"}],
   "user_check": {"expects": "<one line>", "tested_as": "<one line>", "match": "yes" | "partly" | "no", "evidence": ["E12"], "missing": "<one line, or empty>"},
   "gaps": [{"text": "<one line>", "kind": "proof" | "leftover" | "review" | "fit", "defeats_claim": true | false, "documented": true | false, "revisit_when": "<one line>", "decision": "none" | "declined" | "accepted", "decision_reason": "<one line>", "decision_evidence": "<E12, or the pull request note>", "accepted_by": "<who, or empty>", "accepted_on": "<YYYY-MM-DD, or empty>"}],
   "claims": [{"claim": "<short quote>", "state": "supported" | "unverified" | "contradicted", "evidence": ["E12"], "why": "<one line>"}],
@@ -1784,6 +1792,8 @@ def normalize_verdict(v):
         and v.get("question").strip() else None,
         "proved_how": _str(v.get("proved_how")),
         "user_check": _user_check(v.get("user_check")),
+        "enforcement": [_enforcement_item(x) for x in _dicts(v.get("enforcement"))
+                        if _line(x.get("rule"))],
     }
 
 
@@ -1832,6 +1842,101 @@ def user_check_line(uc):
     return line
 
 
+ENFORCED_BY = ("code", "instruction", "nothing")
+ENFORCE_PREFIX = "Nothing in code enforces: "
+ENFORCE_REVISIT = "before this merges, or when a gate that fails is added"
+ABSOLUTE_WORDS = ("always", "never", "every", "each time", "whenever", "every time")
+_ABSOLUTE_RE = re.compile(r"\b(%s)\b" % "|".join(re.escape(w) for w in ABSOLUTE_WORDS),
+                          re.I)
+_STOPWORDS = {"that", "this", "with", "from", "into", "when", "each", "every", "always",
+              "never", "must", "should", "will", "have", "there", "their", "then",
+              "than", "they", "what", "which", "only", "also", "before", "after"}
+
+
+def _enforcement_item(x):
+    by = x.get("enforced_by") if x.get("enforced_by") in ENFORCED_BY else "nothing"
+    return {"rule": _line(x.get("rule")), "enforced_by": by,
+            "evidence": [_line(e) for e in x.get("evidence") or [] if _line(e)]
+            if isinstance(x.get("evidence"), list) else
+            ([_line(x.get("evidence"))] if _line(x.get("evidence")) else []),
+            "bypass": _line(x.get("bypass"))}
+
+
+def _words(text):
+    return {w for w in re.findall(r"[a-z][a-z0-9_-]{3,}", (text or "").lower())
+            if w not in _STOPWORDS}
+
+
+def absolute_claim(rule, texts):
+    """The first text that says the rule always, never, or every time holds: it
+    carries a word from ABSOLUTE_WORDS and shares two or more words of four or more
+    letters with the rule."""
+    rw = _words(rule)
+    return next((t for t in texts if t and _ABSOLUTE_RE.search(t)
+                 and len(rw & _words(t)) >= 2), None)
+
+
+def _rule_gap(rule, own):
+    """The judge's gap for this rule: the one that shares the most words with it,
+    at least two and at least half of the shorter text's words, not counting the
+    gap's opening words. Each gap answers one rule."""
+    rw = _words(rule)
+    best, pick = 0.0, None
+    for n, g in enumerate(own):
+        gw = _words(g["text"][len(ENFORCE_PREFIX):])
+        shared = len(rw & gw)
+        score = shared / min(len(rw), len(gw)) if shared >= 2 else 0.0
+        if score > best:
+            best, pick = score, n
+    return own.pop(pick) if best >= 0.5 else None
+
+
+def enforcement_gaps(verdict, facts):
+    """A gap for each rule that no code enforces, its defeats_claim set from the
+    stated intent's goal and the claims. Returns (gaps, overrides)."""
+    gaps, overrides = [], []
+    texts = [(facts.get("intent") or {}).get("goal") or ""] + [
+        c["claim"] for c in verdict["claims"]]
+    own = [g for g in verdict["gaps"] if g["text"].startswith(ENFORCE_PREFIX)]
+    for item in verdict["enforcement"]:
+        if item["enforced_by"] == "code" and not item["evidence"]:
+            item["enforced_by"] = "instruction"
+            overrides.append({"rule": "enforcement_without_evidence",
+                              "detail": "the judge said code enforces \"%s\" but cited "
+                                        "nothing; read as instruction" % item["rule"]})
+        if item["enforced_by"] == "code":
+            continue
+        listed = _rule_gap(item["rule"], own)
+        claim = absolute_claim(item["rule"], texts)
+        if listed is None:
+            text = "%s%s It rests on %s. Bypass today: %s" % (
+                ENFORCE_PREFIX, _sentence(item["rule"]),
+                "an instruction only" if item["enforced_by"] == "instruction"
+                else "nothing", _sentence(item["bypass"] or "not found"))
+            listed = dict(_code_gap(text), kind="fit", revisit_when=ENFORCE_REVISIT)
+            gaps.append(listed)
+            overrides.append({"rule": "enforcement_gap", "detail": text})
+        defeats = claim is not None
+        if listed["defeats_claim"] is not defeats:
+            overrides.append({"rule": "enforcement_defeats_claim",
+                              "detail": "set defeats_claim to %s for \"%s\"%s" % (
+                                  defeats, item["rule"],
+                                  ": \"%s\" says it always holds" % claim if claim
+                                  else ": no goal or claim says it always holds")})
+        listed["defeats_claim"] = defeats
+        if defeats:
+            listed.setdefault("decision", "none")
+            listed.setdefault("decision_reason", "")
+            listed.setdefault("decision_evidence", "")
+    return gaps, overrides
+
+
+def enforcement_lines(items):
+    return ["Rule: %s Enforced by: %s.%s" % (
+        _sentence(x["rule"]), x["enforced_by"],
+        " Bypass: %s" % _sentence(x["bypass"]) if x["bypass"] else "") for x in items]
+
+
 def _code_gap(text):
     return {"text": text, "kind": "proof", "defeats_claim": False,
             "documented": False, "revisit_when": CODE_GAP_REVISIT, "source": "code"}
@@ -1851,6 +1956,9 @@ def code_gaps(verdict, facts, items_by_id, shown_ids):
         overrides.append({"rule": "kind_skips_proof_but_production_changed",
                           "detail": "kind is %s, but production files changed (%s): %s"
                           % (kind, facts.get("production_source"), names)})
+    more, why = enforcement_gaps(verdict, facts)
+    gaps += more
+    overrides += why
     more, why = intent_gaps(facts)
     gaps += more
     overrides += why
@@ -2172,6 +2280,7 @@ def write_receipt(result, items_by_id, args, pr):
         "kind": result["kind"],
         "proved_how": result["proved_how"],
         "user_check": result["user_check"],
+        "enforcement": result["enforcement"],
         "intent": {k: (result.get("facts") or {}).get(k) for k in (
             "intent_timing", "intent_timing_evidence", "intent_confirmation",
             "intent_mismatch")},
@@ -2202,7 +2311,7 @@ def write_receipt(result, items_by_id, args, pr):
 
 def _intent_out(result):
     line = intent_line(result.get("facts") or {})
-    return [line] if line else []
+    return enforcement_lines(result.get("enforcement") or []) + ([line] if line else [])
 
 
 def signal_text(result):
@@ -2250,7 +2359,7 @@ def empty_result(judge_cmd):
             "waiting_on_checks": False, "pending_checks": [],
             "next_step_by_code": False, "goal": "", "kind": "",
             "proof": {"level": "", "evidence": [], "why": ""}, "gaps": [],
-            "user_check": _user_check(None),
+            "user_check": _user_check(None), "enforcement": [],
             "claims": [], "mechanical": {"ok": None, "why": ""},
             "next_step": None, "also_open": [], "question": None,
             "proved_how": "", "gaps_block": gapslib.render_block([]),

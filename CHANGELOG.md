@@ -64,6 +64,12 @@ All notable changes to proofgate are documented here. Format follows
 - The judge counts a successful check on the head commit as support for a claim
   that a suite, lint, or build passes, when the check names that suite. The facts
   name that commit in `checks.head`.
+- **The judge asks what enforces each rule.** For a change that adds or changes a
+  rule, the judge lists it with what enforces it (`code`, `instruction`, or
+  `nothing`) and the simplest bypass. A rule that no code enforces gets a gap in
+  plain words, and code makes that gap defeat the change's claim when the goal or a
+  claim says the rule always, never, or every time holds. `code` without evidence
+  reads as `instruction`. The list is in the verdict, the signal, and the receipt.
 - **Code checks the Intent block, not the session's word.** The facts gain
   `intent_timing` (`before_work`, `after_work`, `no_work_seen`, or `none`) with
   where the block and the first edit to a file under work appear, by the session or

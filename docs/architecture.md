@@ -367,6 +367,13 @@ reports findings:
   `unverified`.
 - Code keeps each claim once: claims with the same words, ignoring case and
   spacing, become one claim in the worst state any of them had.
+- `enforcement`: for a change that adds or changes a rule (something must always,
+  never, or every time happen; a gate, a check, a required step, a policy), each
+  rule with `enforced_by` (`code`, `instruction`, or `nothing`), the `evidence` for
+  `code`, and the simplest `bypass` today. `code` means something errors, blocks,
+  or fails when the rule breaks: a hook, a check that exits nonzero, a CI check, or a
+  test that fails. Text that tells a person or a model to follow the rule is
+  `instruction`, even when it tells them to run a checking script.
 - `user_check`: what a person using the change expects (`expects`, from the stated
   intent's goal or the task), what was actually run (`tested_as`, with `evidence`),
   whether they `match` (`yes` only when a run did what the user does, through the
@@ -451,11 +458,25 @@ Code adds its own proof gaps (`kind: proof`, `documented: false`,
   reads `A user expects: <expects>. Tested as: <tested_as>. Still to run:
   <missing>.`, to revisit "when that run is done, before this merges", and records
   `user_check_gap`. It then follows the usual rules for gaps.
+- A rule isn't enforced by code, and none of the judge's gaps that start with
+  "Nothing in code enforces: " shares two or more words of four or more letters with
+  the rule, and at least half of the shorter text's words (each such gap answers
+  one rule, best match first). Code adds one: "Nothing in code
+  enforces: <rule>. It rests on an instruction only (or nothing). Bypass today:
+  <bypass>.", and records `enforcement_gap`. For every such gap, code sets
+  `defeats_claim`: it's true when the stated intent's goal or a claim carries one of
+  "always", "never", "every", "each time", "whenever", or "every time" and shares
+  two or more words of four or more letters with the rule. When that differs from
+  the judge's flag, code records `enforcement_defeats_claim`. A defeating one is a
+  `defeating_gap` with `decision: none`: add the gate, or narrow the claim. `code`
+  with no evidence reads as `instruction`, recorded as
+  `enforcement_without_evidence`.
 - The judge says `match: yes` but rates proof below the level the kind needs. Code
   sets `match` to `partly` and records `user_check_above_proof`.
 
 A reply with no `user_check` reads as `match: unreported`, and code adds nothing for
-it. The user check is in the result JSON and the receipt. The signal shows it as
+it. The signal lists each rule with what enforces it and its bypass, and the result
+JSON and the receipt carry `enforcement`. The user check is in the result JSON and the receipt. The signal shows it as
 the last line on `ready` and `needs_you`, and, when `match` isn't `yes`, right under
 the next step on `not_yet`.
 

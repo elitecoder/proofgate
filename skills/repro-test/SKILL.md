@@ -50,7 +50,7 @@ Run the proof step with a one-line claim and the exact test command:
 
 If the prove helper is absent, rerun the exact test command and paste the full, unedited output.
 
-The repro test proves the fix at its layer. When the person reaches the bug through the app or a command, also run the fix that way once and show the outcome. `pg-ready` compares the strongest run with what the user expects, and lists a proof gap when they don't match.
+The repro test proves the fix at its layer. When the person reaches the bug through the app or a command, also run the fix that way once and show the outcome. `pg-ready` compares the strongest run with what the user expects, and lists a proof gap when they don't match. When the fix is a rule that must always hold, also add the check that fails when it breaks (a hook, a test, or a CI check); instructions alone leave a gap.
 
 ## 7. Report
 
