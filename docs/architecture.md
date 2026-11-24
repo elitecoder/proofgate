@@ -684,10 +684,23 @@ run it, and the two share the claims check's block count, so together they block
 most twice in a turn. The `Stop` hook's timeout is 480 seconds, enough for a judge
 call (240 seconds) and its `gh` reads.
 
-1. **Find the pull request.** The open PR of the checkout's current branch (`gh pr
-   view` in the hook's `cwd`). Otherwise, the one PR whose URL `gh pr create` printed
-   in the session. With no PR, or two or more opened PRs and no branch PR, the step
-   does nothing.
+1. **Find the pull request.** Only an open PR is judged.
+   - The open PR of the checkout's current branch (`gh pr view` in the hook's `cwd`)
+     comes first.
+   - Otherwise, the candidates are the PRs whose URL `gh pr create` printed, in the
+     main session or in any of its helpers' records, and the PR URLs in the main
+     session's last three messages or its tool output whose head branch the session
+     or a helper pushed (`git push ... <branch>`, the destination of `src:dst`, or
+     `gh pr create --head <branch>`). A PR that's only mentioned isn't a candidate.
+   - Each candidate's state comes from `gh pr view <url> --json url,state,headRefName`.
+     Of the open ones, the latest to appear in the record wins. Two or more open
+     ones that appeared at that same latest time, or a latest one with no time, is
+     ambiguous, and the step does nothing.
+   - When no candidate is open but some merged or closed, the step writes a record
+     for the latest of them, with status `merged` or `closed` and the summary "The
+     pull request is merged, so there's nothing to judge". It judges nothing and
+     sends nothing back. A session that opens a new PR later is judged on that one.
+   - With no candidate at all, it does nothing.
 2. **Judge only when something relevant changed.** The record keeps a fingerprint
    of what can change the verdict: the PR's head commit, its title and body, the
    state of each check, its reviews (author, state, and time) and comment count, the
@@ -710,7 +723,9 @@ call (240 seconds) and its `gh` reads.
      once more when it finishes. A run is never killed, so its judge is never
      orphaned. A run that fails, or takes more than 480 seconds, writes its error to
      the record. A `running` record whose process is gone reads as "the background
-     judge ended without a result", and the next stop judges again.
+     judge ended without a result", and the next stop judges again. The timeout is
+     raised as its own exception, not an I/O error, so no code that catches I/O
+     errors swallows it.
    - In `on`, the judge runs in the hook, since its answer decides whether the
      session goes on.
 4. **Route.**
@@ -747,7 +762,7 @@ version 1:
 |---|---|
 | `schema` | `1` |
 | `session_id`, `transcript`, `cwd`, `pr`, `pr_title`, `time`, `mode` | Which session, where, which PR, when, and `watch` or `on` |
-| `status`, `summary`, `blockers`, `question`, `next_step` | The verdict (`running` while a background run judges); `summary` is one plain line with the status in words, the gaps to fix and to write down, and the question; `next_step` is the text the session is sent back with |
+| `status`, `summary`, `blockers`, `question`, `next_step` | The verdict (`running` while a background run judges, `merged` or `closed` for a PR that's done); `summary` is one plain line with the status in words, the gaps to fix and to write down, and the question; `next_step` is the text the session is sent back with |
 | `user_check` | What a user expects, what was tested, and whether they match |
 | `gaps` | Each gap's `id`, `kind`, `text`, `documented`, and `closable` |
 | `closable_gaps` | The gaps the session can close now and hasn't been sent back for |

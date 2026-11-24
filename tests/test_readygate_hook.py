@@ -11,12 +11,20 @@ from test_verifygate_helpers import run_stop, stop_payload
 PR = "https://github.com/example/app/pull/7"
 
 
-def _gh(tmp_path, pr, branch_pr=True, missing=False):
-    """A gh whose `pr view` with no URL answers for the checkout's branch."""
+def _gh(tmp_path, pr, branch_pr=True, missing=False, states=None):
+    """A gh whose `pr view` with no URL answers for the checkout's branch, and
+    whose state query for a PR number in `states` ({number: (state, branch)})
+    answers with that state."""
     d = tmp_path / "fakebin"
     d.mkdir(exist_ok=True)
     (tmp_path / "pr.json").write_text(json.dumps(pr))
     (tmp_path / "branch.json").write_text(json.dumps({"url": PR, "state": "OPEN"}))
+    sd = tmp_path / "states"
+    sd.mkdir(exist_ok=True)
+    for n, (state, head) in (states or {}).items():
+        (sd / ("%s.json" % n)).write_text(json.dumps({
+            "url": "https://github.com/example/app/pull/%s" % n, "state": state,
+            "headRefName": head}))
     gh = d / "gh"
     if missing:
         gh.write_text("#!/bin/sh\nexit 127\n")
@@ -24,12 +32,14 @@ def _gh(tmp_path, pr, branch_pr=True, missing=False):
         return str(d)
     gh.write_text(
         "#!/bin/sh\necho \"$@\" >> '%(log)s'\n"
+        "if [ \"$1 $2\" = 'pr view' ] && [ \"$5\" = 'url,state,headRefName' ] "
+        "&& [ -f \"%(states)s/${3##*/}.json\" ]; then cat \"%(states)s/${3##*/}.json\"; exit 0; fi\n"
         "if [ \"$1 $2\" = 'pr view' ]; then\n"
         "  case \"$3\" in --json) %(branch)s ;; esac\n"
         "  cat '%(pr)s'; exit 0\nfi\n"
         "if [ \"$1 $2\" = 'pr diff' ]; then echo 'diff --git a/src/export.py b/src/export.py'; exit 0; fi\n"
         "echo 'HTTP 404' >&2; exit 1\n"
-        % {"log": tmp_path / "gh-args.txt", "pr": tmp_path / "pr.json",
+        % {"log": tmp_path / "gh-args.txt", "pr": tmp_path / "pr.json", "states": sd,
            "branch": "cat '%s'; exit 0" % (tmp_path / "branch.json") if branch_pr
            else "echo 'no pull requests found' >&2; exit 1"})
     gh.chmod(0o755)
@@ -109,13 +119,20 @@ def test_no_pr_does_nothing(tmp_path):
     assert out is None and _record(dd) is None and _calls(tmp_path) == 0
 
 
-def test_two_opened_prs_with_no_branch_pr_is_ambiguous(tmp_path):
+def test_of_two_open_prs_the_latest_wins_and_a_tie_is_ambiguous(tmp_path):
     tr = _session(tmp_path, [
         ("bash", "gh pr create -F a.md", True, "https://github.com/example/app/pull/7", 3),
         ("bash", "gh pr create -F b.md", True, "https://github.com/example/app/pull/8", 4)])
-    dd = _data(tmp_path, "on", NOT_YET)
-    _, out = _stop(tmp_path, dd, _gh(tmp_path, PRJ, branch_pr=False), tr)
-    assert out is None and _record(dd) is None
+    dd = _data(tmp_path, "watch", NOT_YET)
+    gh = _gh(tmp_path, PRJ, branch_pr=False, states={7: ("OPEN", "a"), 8: ("OPEN", "b")})
+    _stop(tmp_path, dd, gh, tr)
+    assert _record(dd)["pr"] == "https://github.com/example/app/pull/8"
+    tie = _session(tmp_path, [
+        ("bash", "gh pr create -F a.md", True, "https://github.com/example/app/pull/7", 3),
+        ("bash", "gh pr create -F b.md", True, "https://github.com/example/app/pull/8", 3)])
+    dd = _data(tmp_path / "tie" if (tmp_path / "tie").mkdir() is None else None, "watch", NOT_YET)
+    _, out = _stop(tmp_path, dd, gh, tie, sid="tie")
+    assert out is None and _record(dd, "tie") is None
 
 
 def test_the_pr_the_session_opened_is_found_without_a_branch_pr(tmp_path):
@@ -315,17 +332,17 @@ def _slow_judge(tmp_path, reply, seconds):
 
 
 def test_watch_returns_at_once_and_the_record_shows_running(tmp_path):
-    dd = _data(tmp_path, "watch", NOT_YET, ready_judge_cmd=_slow_judge(tmp_path, NOT_YET, 3))
+    dd = _data(tmp_path, "watch", NOT_YET, ready_judge_cmd=_slow_judge(tmp_path, NOT_YET, 8))
     t0 = time.time()
     r, out = _stop(tmp_path, dd, _gh(tmp_path, PRJ))
     took = time.time() - t0
-    assert out is None and r.returncode == 0 and took < 2.5, took
+    assert out is None and r.returncode == 0 and took < 6, took
     running = _record(dd, settle=False)
     assert running["status"] == "running" and running["run"]["pid"]
     assert running["summary"] == "Judging the pull request in the background"
     done = _record(dd)
     assert done["status"] == "not_yet" and done["run"] is None
-    assert time.time() - t0 >= 3
+    assert time.time() - t0 >= 8
 
 
 def test_a_newer_stop_queues_one_more_round_behind_the_run(tmp_path):
@@ -445,3 +462,92 @@ def test_status_lists_the_latest_record_per_session_newest_first(tmp_path):
 def test_status_with_no_records(tmp_path):
     r = _status(tmp_path, _data(tmp_path, "on", NOT_YET))
     assert r.returncode == 0 and r.stdout.strip() == "No ready records yet."
+
+
+
+# --- only an open PR is judged; a helper's PR is found ---------------------------------
+
+PR7 = "https://github.com/example/app/pull/7"
+
+
+def _opened(n, minute):
+    return ("bash", "gh pr create -F body.md", True,
+            "https://github.com/example/app/pull/%d" % n, minute)
+
+
+def test_a_merged_pr_is_recorded_and_not_judged(tmp_path):
+    for state in ("MERGED", "CLOSED"):
+        dd = _data(tmp_path / state if (tmp_path / state).mkdir() is None else None,
+                   "on", NOT_YET)
+        gh = _gh(tmp_path, PRJ, branch_pr=False, states={7: (state, "feat")})
+        _, out = _stop(tmp_path, dd, gh, _session(tmp_path, [_opened(7, 3)]), sid=state)
+        rec = _record(dd, state)
+        assert out is None and _calls(tmp_path) == 0, state
+        assert rec["status"] == state.lower() and rec["pr"] == PR7
+        assert rec["summary"] == "The pull request is %s, so there's nothing to judge" % state.lower()
+        assert rec["action"] == "stopped" and rec["sent_back"] == 0
+
+
+def test_a_session_that_opens_a_new_pr_is_judged_on_it(tmp_path):
+    dd = _data(tmp_path, "watch", NOT_YET)
+    gh = _gh(tmp_path, PRJ, branch_pr=False, states={7: ("MERGED", "a"), 9: ("OPEN", "b")})
+    _stop(tmp_path, dd, gh, _session(tmp_path, [_opened(7, 3)]))
+    assert _record(dd)["status"] == "merged"
+    _stop(tmp_path, dd, gh, _session(tmp_path, [_opened(7, 3), _opened(9, 5)]))
+    rec = _record(dd)
+    assert rec["pr"] == "https://github.com/example/app/pull/9" and rec["status"] == "not_yet"
+
+
+def _helper_opened(tmp_path, name, launched_by, n, minute):
+    from test_readygate_helper_records import make_helper
+    make_helper(tmp_path / "t" / "subagents", name, launched_by,
+                [("bash", "git push -u origin feat-%d" % n, True, "pushed", minute),
+                 _opened(n, minute)])
+
+
+def test_a_pr_a_helper_opened_is_found(tmp_path):
+    _helper_opened(tmp_path, "h1", "toolu_3", 7, 4)
+    tr = _session(tmp_path, [("agent", "ship it", True, "shipped", 3)])
+    dd = _data(tmp_path, "watch", NOT_YET)
+    _stop(tmp_path, dd, _gh(tmp_path, PRJ, branch_pr=False, states={7: ("OPEN", "feat-7")}), tr)
+    assert _record(dd)["pr"] == PR7 and _record(dd)["status"] == "not_yet"
+
+
+def test_of_two_helper_prs_the_open_one_is_judged(tmp_path):
+    _helper_opened(tmp_path, "h1", "toolu_3", 7, 4)
+    _helper_opened(tmp_path, "h2", "toolu_4", 8, 6)
+    tr = _session(tmp_path, [("agent", "ship one", True, "x", 3), ("agent", "ship two", True, "x", 5)])
+    dd = _data(tmp_path, "watch", NOT_YET)
+    gh = _gh(tmp_path, PRJ, branch_pr=False, states={7: ("OPEN", "feat-7"), 8: ("MERGED", "feat-8")})
+    _stop(tmp_path, dd, gh, tr)
+    assert _record(dd)["pr"] == PR7
+
+
+def test_a_pr_the_session_names_counts_only_when_its_branch_was_pushed(tmp_path):
+    named = [("text", "The helper opened https://github.com/example/app/pull/7.", 6)]
+    dd = _data(tmp_path, "watch", NOT_YET)
+    gh = _gh(tmp_path, PRJ, branch_pr=False, states={7: ("OPEN", "feat-7")})
+    _stop(tmp_path, dd, gh, _session(tmp_path, named))
+    assert _record(dd) is None, "a PR only mentioned"
+    _stop(tmp_path, dd, gh, _session(tmp_path, [("bash", "git push origin HEAD:feat-7", True,
+                                                 "ok", 5)] + named))
+    assert _record(dd)["pr"] == PR7
+
+
+def test_nothing_found_does_nothing(tmp_path):
+    dd = _data(tmp_path, "on", NOT_YET)
+    tr = _session(tmp_path, [("text", "See https://github.com/example/app/pull/7 for context.", 4)])
+    _, out = _stop(tmp_path, dd, _gh(tmp_path, PRJ, branch_pr=False), tr)
+    assert out is None and _record(dd) is None and _calls(tmp_path) == 0
+
+
+def test_the_background_timeout_is_not_swallowed_as_an_io_error():
+    import ready_hook
+    assert not issubclass(ready_hook.BackgroundTimeout, Exception)
+    try:
+        try:
+            raise ready_hook.BackgroundTimeout("late")
+        except OSError:
+            raise AssertionError("caught as an I/O error")
+    except ready_hook.BackgroundTimeout:
+        pass

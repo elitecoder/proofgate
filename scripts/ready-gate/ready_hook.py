@@ -39,7 +39,8 @@ BACKGROUND_TIMEOUT_S = 480
 AGENT_WORK = {"defeating_gap", "closable_gap", "contradicted_claim", "unverified_claim",
               "undocumented_gaps", "mechanical", "judge"}
 STATUS_WORDS = {"ready": "Ready", "not_yet": "Not ready", "needs_you": "Needs you",
-                "error": "Error", "running": "Judging"}
+                "error": "Error", "running": "Judging", "merged": "Merged",
+                "closed": "Closed"}
 _PR_URL_RE = re.compile(r"https?://[^\s/]+/[^\s/]+/[^\s/]+/pull/\d+")
 _QUESTION_START = ("what", "why", "how", "is", "are", "can", "could", "does", "do",
                    "did", "should", "would", "will", "where", "when", "which", "who")
@@ -81,25 +82,110 @@ def _git(args, cwd):
     return p.stdout if p.returncode == 0 else None
 
 
+_PUSH_RE = re.compile(r"\bgit\s+push\b([^;&|\n]*)")
+_HEAD_FLAG_RE = re.compile(r"\bgh\s+pr\s+create\b[^;&|\n]*?--head[ =](\S+)")
+
+
+def _pushed_branches(items):
+    """The branches a set of Bash calls pushed: `git push ... <branch>` (the
+    destination of `src:dst`) and `gh pr create --head <branch>`."""
+    out = set()
+    for it in items:
+        if it["kind"] != "bash":
+            continue
+        for args in _PUSH_RE.findall(it["command"]):
+            toks = [t for t in args.split() if not t.startswith("-")]
+            if len(toks) >= 2:
+                out.add(toks[-1].split(":")[-1].replace("refs/heads/", ""))
+        out |= set(_HEAD_FLAG_RE.findall(it["command"]))
+    out.discard("")
+    return out
+
+
+def _helper_items(transcript):
+    """The Bash calls in this session's helper records that open or push a PR."""
+    items = []
+    folder = rc.helpers_dir(transcript)
+    for path in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        full = os.path.join(folder, path)
+        if not path.endswith(".jsonl"):
+            continue
+        try:
+            with open(full, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        if "gh pr create" in text or "git push" in text:
+            items += rc.parse_transcript(full, helper=True)["items"]
+    return items
+
+
+def _pr_info(url):
+    out, err = _gh(["pr", "view", url, "--json", "url,state,headRefName"])
+    if err or not out:
+        return None, err
+    try:
+        info = json.loads(out)
+    except ValueError:
+        return None, None
+    return (info if isinstance(info, dict) else None), None
+
+
 def find_pr(transcript, cwd, parsed):
-    """(url, from_branch, error). The open PR of the checkout's current branch;
-    else the one PR that `gh pr create` printed in the session. Two or more
-    opened PRs with no branch PR is ambiguous: no PR."""
+    """(url, from_branch, ended, error). Only an open PR is judged.
+
+    The open PR of the checkout's current branch comes first. Otherwise the
+    candidates are the PRs that `gh pr create` printed, in the main session or
+    in a helper's record, and the PR URLs in the main session's last messages or
+    tool output whose head branch the session or its helpers pushed. Of the open
+    ones, the latest to appear wins. Two or more open ones that appeared at that
+    same latest time, or a latest one with no time, is ambiguous: no PR. When no
+    candidate is open but some merged or closed, ended is the latest of them."""
     out, err = _gh(["pr", "view", "--json", "url,state"], cwd)
     if err:
-        return None, False, err
+        return None, False, None, err
+    branch = {}
     if out:
         try:
-            pr = json.loads(out)
+            branch = json.loads(out)
         except ValueError:
-            pr = {}
-        if pr.get("state") in (None, "OPEN") and pr.get("url"):
-            return pr["url"], True, None
-    opened = []
-    for it in parsed["items"]:
+            branch = {}
+        if branch.get("state") in (None, "OPEN") and branch.get("url"):
+            return branch["url"], True, None, None
+    helper = _helper_items(transcript)
+    seen = {}
+    for it in parsed["items"] + helper:
         if it["kind"] == "bash" and "gh pr create" in it["command"]:
-            opened += [u for u in _PR_URL_RE.findall(it["output"]) if u not in opened]
-    return (opened[0] if len(opened) == 1 else None), False, None
+            for u in _PR_URL_RE.findall(it["output"]):
+                seen[u] = max(seen.get(u, 0), it.get("epoch") or 0)
+    pushed = _pushed_branches(parsed["items"] + helper)
+    named = {}
+    texts = [(a["text"], rc.to_epoch(a["ts"])) for a in parsed["assistant"][-3:]]
+    texts += [(it["output"], it.get("epoch")) for it in parsed["items"] if it["kind"] == "bash"]
+    for text, at in texts:
+        for u in _PR_URL_RE.findall(text or ""):
+            if u not in seen:
+                named[u] = max(named.get(u, 0), at or 0)
+    candidates = []
+    for u, at in list(seen.items()) + list(named.items()):
+        info, err = _pr_info(u)
+        if err:
+            return None, False, None, err
+        if info is None or (u in named and info.get("headRefName") not in pushed):
+            continue
+        candidates.append((at, u, info.get("state")))
+    if branch.get("url") and branch.get("state") in ("MERGED", "CLOSED"):
+        candidates.append((0, branch["url"], branch["state"]))
+    opened = sorted([c for c in candidates if c[2] == "OPEN"], reverse=True)
+    if opened:
+        latest = [c for c in opened if c[0] == opened[0][0]]
+        if len(latest) > 1 or not opened[0][0]:
+            return None, False, None, None
+        return opened[0][1], False, None, None
+    ended = sorted([c for c in candidates if c[2] in ("MERGED", "CLOSED")], reverse=True)
+    if ended:
+        return None, False, {"url": ended[0][1], "state": ended[0][2]}, None
+    return None, False, None, None
 
 
 def pr_state(url):
@@ -258,6 +344,8 @@ def summary(rec):
         return "Error: %s" % rec["error"]
     if rec.get("status") == "running":
         return "Judging the pull request in the background"
+    if rec.get("status") in ("merged", "closed"):
+        return "The pull request is %s, so there's nothing to judge" % rec["status"]
     fix = {g["id"] for g in rec.get("closable_gaps") or []}
     fix |= {g["id"] for g in rec.get("gaps") or [] if g.get("defeats")}
     write = [g for g in rec.get("gaps") or [] if g.get("documented") is False
@@ -285,9 +373,12 @@ def step(data, dd, cfg, turn_blocks, turn_cap):
     cwd = str(data.get("cwd") or "")
     try:
         parsed = rc.parse_transcript(transcript)
-        url, from_branch, err = find_pr(transcript, cwd, parsed)
+        url, from_branch, ended, err = find_pr(transcript, cwd, parsed)
         if err:
             _write_error(dd, sid, transcript, None, m, cwd, err)
+            return {}
+        if ended:
+            _write_ended(dd, sid, transcript, m, cwd, ended)
             return {}
         if not url:
             return {}
@@ -326,6 +417,19 @@ def step(data, dd, cfg, turn_blocks, turn_cap):
         return {}
 
 
+def _write_ended(dd, sid, transcript, m, cwd, ended):
+    """A record for a PR that merged or closed: nothing to judge or send back."""
+    state = ended["state"].lower()
+    with _Lock(dd, sid):
+        prev = read_record(dd, sid)
+        if prev.get("pr") == ended["url"] and prev.get("status") == state:
+            return
+        rec = new_record(sid, transcript, ended["url"], m, {}, cwd)
+        rec.update(status=state, action="stopped")
+        rec["summary"] = summary(rec)
+        write_json(record_path(dd, sid), rec)
+
+
 def _write_error(dd, sid, transcript, url, m, cwd, err):
     try:
         with _Lock(dd, sid):
@@ -354,6 +458,10 @@ def _start_background(dd, rec, job):
     return {}
 
 
+class BackgroundTimeout(BaseException):
+    """Not an OSError, so no code that catches I/O errors swallows it."""
+
+
 def background(job_path):
     """The detached run: judge, then judge once more for each queued stop, and
     write the result only while this run is still the session's run."""
@@ -362,8 +470,8 @@ def background(job_path):
     dd, sid = pg.data_dir(), job["session_id"]
 
     def timed_out(*_):
-        raise TimeoutError("the background judge took more than %d seconds"
-                           % BACKGROUND_TIMEOUT_S)
+        raise BackgroundTimeout("the background judge took more than %d seconds"
+                                % BACKGROUND_TIMEOUT_S)
     signal.signal(signal.SIGALRM, timed_out)
     signal.alarm(BACKGROUND_TIMEOUT_S)
     try:

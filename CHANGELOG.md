@@ -64,6 +64,10 @@ All notable changes to proofgate are documented here. Format follows
 - The judge counts a successful check on the head commit as support for a claim
   that a suite, lint, or build passes, when the check names that suite. The facts
   name that commit in `checks.head`.
+- The ready step judges only an open pull request. A merged or closed one gets a
+  record that says so, with nothing judged or sent back. It also finds a PR a
+  helper opened, from the helpers' records, and a PR the session names when the
+  session or a helper pushed its branch; of the open ones, the latest wins.
 - The ready step in `watch` runs the judge in the background, so a stop returns at
   once, with one run per session and a newer stop queued behind it. It judges only
   when something that can change the verdict changed: the PR's head, text, checks,
