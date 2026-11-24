@@ -26,7 +26,8 @@ Print the empty block with `pg-ready --intent-template`, then fill in every fiel
 <!-- /proofgate:intent -->
 ```
 
-- Mark `Confirmed: yes` only when the person confirmed the block in this session. Otherwise mark `Confirmed: assumed`.
+- Write the block before your first edit to any file under work. `pg-ready` checks the timing in code: a block written after the work started is marked late, reads as `Confirmed: assumed`, and adds a gap.
+- Mark `Confirmed: yes` only when the person confirmed the block in this session. Otherwise mark `Confirmed: assumed`. `pg-ready` counts `yes` only when a person's message follows the block in the record.
 - Keep each field to one line.
 - Write the goal as what a person using the change will do and see. `pg-ready` reads it as the user's expectation and compares it with what was actually run.
 

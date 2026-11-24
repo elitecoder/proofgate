@@ -72,7 +72,7 @@ EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 AGENT_TOOLS = {"Agent", "Task"}
 PR_FIELDS = ("title,body,commits,files,statusCheckRollup,reviewDecision,"
              "mergeStateStatus,mergeable,headRefOid,headRefName,baseRefName,isDraft,url,"
-             "reviews,comments")
+             "reviews,comments,createdAt")
 
 _NOT_A_USER_PROMPT = ("<task-notification", "<command-", "<local-command",
                       "<system-reminder", "<bash-", "[Request interrupted",
@@ -323,6 +323,8 @@ def read_helpers(parsed, folder, as_of=None):
             stats["not_found"].append(ref)
             continue
         stats["read"].append(ref)
+        parsed.setdefault("helper_records", []).append(
+            (ref, os.path.join(folder, "agent-%s.jsonl" % found[0])))
         label = "%s (%s)" % (ref, launch["command"] or found[1].get("description")
                                     or found[0])
         for it in _helper_evidence(sub["items"]):
@@ -1016,6 +1018,7 @@ def pr_text_as_of(host, owner, repo, num, t, pr):
     where each came from (history, unedited, or current) and any read error."""
     info, errors = {}, []
     edits, err = _pr_history(host, owner, repo, num, _BODY_EDITS_Q, "userContentEdits")
+    pr["_body_edits"] = edits
     errors.append(err)
     pr["body"], info["as_of_body_source"], err = _text_as_of(
         edits, "editedAt", t, lambda e: e.get("diff"), lambda e: e.get("diff"),
@@ -1229,6 +1232,190 @@ def find_intent(parsed, pr):
     return None, None
 
 
+# --- the Intent block's timing and confirmation ---------------------------------
+
+LATE_INTENT_REVISIT = "before the next change to this pull request"
+INTENT_TIMINGS = ("before_work", "after_work", "no_work_seen", "none")
+
+
+def _has_intent(text):
+    found = intentlib.parse(text)
+    return found is not None and _intent_filled(found)
+
+
+def _edit_text(name, ti):
+    if name == "Write":
+        return str(ti.get("content") or "")
+    if name == "MultiEdit":
+        return "\n".join(str(e.get("new_string") or "") for e in ti.get("edits") or []
+                         if isinstance(e, dict))
+    return str(ti.get("new_string") or ti.get("new_source") or "")
+
+
+def intent_events(path, prefix="", helper=False):
+    """In order: each filled Intent block (in assistant text or an edit), each
+    edit, and, outside a helper's record, each message from a person. A person's
+    message is a user line that _is_real_prompt accepts: not sidechain, meta, a
+    compact summary, or system-sourced, with no tool result, and not a task
+    notification, command, hook output, or system reminder."""
+    out = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for n, line in enumerate(f, 1):
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict) or (obj.get("isSidechain") and not helper):
+                continue
+            ts = obj.get("timestamp") if isinstance(obj.get("timestamp"), str) else None
+            at = {"ref": "%sL%d" % (prefix, n), "epoch": to_epoch(ts), "ts": ts}
+            msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+            content = msg.get("content")
+            if obj.get("type") == "user":
+                if not helper and _is_real_prompt(obj, _user_text(content)):
+                    out.append(dict(at, kind="person"))
+                continue
+            if obj.get("type") != "assistant":
+                continue
+            if isinstance(content, str):
+                content = [{"type": "text", "text": content}]
+            for b in content if isinstance(content, list) else []:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "text" and _has_intent(str(b.get("text") or "")):
+                    out.append(dict(at, kind="intent"))
+                elif b.get("type") == "tool_use" and b.get("name") in EDIT_TOOLS:
+                    ti = b.get("input") if isinstance(b.get("input"), dict) else {}
+                    p = ti.get("file_path") or ti.get("notebook_path") or ti.get("path")
+                    if _has_intent(_edit_text(b.get("name"), ti)):
+                        out.append(dict(at, kind="intent"))
+                    elif p:
+                        out.append(dict(at, kind="edit", path=str(p)))
+    return out
+
+
+def is_work_path(path, pr_files):
+    """With a PR, an edit to one of its files. Without one, any edit outside
+    temp folders and note, report, or scratch folders."""
+    p = (path or "").replace("\\", "/")
+    if pr_files:
+        return any(p == f or p.endswith("/" + f) for f in pr_files)
+    return bool(p) and not p.startswith(_TEMP_ROOTS) and not (
+        _NON_PRODUCTION_DIRS & set(p.split("/")[:-1]))
+
+
+def _pr_intent_time(pr, pr_url):
+    """(epoch, ref) of the first PR body version with a filled Intent block:
+    from the edit history, else the PR's creation."""
+    m = _PR_URL_RE.match(pr_url or "")
+    if m:
+        edits = pr["_body_edits"] if "_body_edits" in pr else _pr_history(
+            *m.groups(), _BODY_EDITS_Q, "userContentEdits")[0]
+        hits = sorted((to_epoch(e.get("editedAt")), e.get("editedAt")) for e in edits or []
+                      if _has_intent(e.get("diff")) and to_epoch(e.get("editedAt")))
+        if hits:
+            return hits[0][0], "PR text at %s" % hits[0][1]
+    if to_epoch(pr.get("createdAt")) is not None:
+        return to_epoch(pr["createdAt"]), "PR text at %s" % pr["createdAt"]
+    return None, "PR text (time unknown)"
+
+
+def _norm_field(v):
+    return " ".join((v or "").lower().split()).rstrip(".")
+
+
+def check_intent(parsed, events, intent, source, pr, pr_url, as_of):
+    """The Intent block's verified timing, confirmation, and match with the PR.
+    Returns the facts to add."""
+    t = to_epoch(as_of) if as_of else None
+    seen = [e for e in events if e["epoch"] is not None and (t is None or e["epoch"] <= t)]
+    files = [str(f.get("path") or "") for f in (pr or {}).get("files") or []
+             if isinstance(f, dict)]
+    work = next((e for e in seen if e["kind"] == "edit" and is_work_path(e["path"], files)),
+                None)
+    first = next((e for e in seen if e["kind"] == "intent"), None)
+    facts = {"intent_timing": "none", "intent_timing_evidence": None,
+             "intent_confirmation": None, "intent_mismatch": None}
+    if intent is None:
+        return facts
+    if first is not None:
+        at, ref = first["epoch"], first["ref"]
+    else:
+        at, ref = _pr_intent_time(pr or {}, pr_url)
+        if at is None:
+            at = t if t is not None else time.time()
+    if work is None:
+        timing = "no_work_seen"
+    else:
+        timing = "before_work" if at <= work["epoch"] else "after_work"
+    facts["intent_timing"] = timing
+    facts["intent_timing_evidence"] = {"intent": ref, "work": work["ref"] if work else None,
+                                       "work_path": work["path"] if work else None}
+    claimed = intent.get("confirmed") or ""
+    person = next((e for e in seen if e["kind"] == "person" and first is not None
+                   and e["epoch"] > first["epoch"]), None)
+    if claimed != "yes":
+        verified, why = "assumed", "the block says %s" % (claimed or "nothing")
+    elif timing == "after_work":
+        verified, why = "assumed", "the block was written after the work started"
+    elif first is None:
+        verified, why = "assumed", ("the block is only in the pull request text, and no "
+                                    "transcript shows it, so a yes can't be checked")
+    elif person is None:
+        verified, why = "assumed", ("no message from a person came after the block first "
+                                    "appeared")
+    else:
+        verified, why = "yes", "a person wrote at %s, after the block at %s" % (
+            person["ref"], first["ref"])
+    facts["intent_confirmation"] = {"claimed": claimed or None, "verified": verified,
+                                    "why": why, "evidence": person["ref"] if person
+                                    and verified == "yes" else None}
+    if source == "pr":
+        mine = next((intentlib.parse(b) for b in reversed(parsed["blobs"])
+                     if _has_intent(b)), None)
+        if mine is not None:
+            diff = {k: {"pr": intent.get(k), "transcript": mine.get(k)}
+                    for k in ("goal", "target")
+                    if _norm_field(intent.get(k)) != _norm_field(mine.get(k))}
+            facts["intent_mismatch"] = diff or None
+    return facts
+
+
+def intent_gaps(facts):
+    """Fit gaps from the intent checks. Returns (gaps, overrides)."""
+    gaps, overrides = [], []
+    ev = facts.get("intent_timing_evidence") or {}
+    if facts.get("intent_timing") == "after_work":
+        text = ("The Intent block was written after the work started (first edit to %s "
+                "at %s, block at %s), so it can't show that the work matches what was "
+                "asked." % (ev.get("work_path"), ev.get("work"), ev.get("intent")))
+        gaps.append(dict(_code_gap(text), kind="fit", revisit_when=LATE_INTENT_REVISIT))
+        overrides.append({"rule": "late_intent", "detail": text})
+    for field, pair in (facts.get("intent_mismatch") or {}).items():
+        label = dict(intentlib.FIELDS)[field]
+        text = ("The Intent block in the pull request doesn't match the session's: %s "
+                "\"%s\" in the pull request, \"%s\" in the session." % (
+                    label, pair["pr"], pair["transcript"]))
+        gaps.append(dict(_code_gap(text), kind="fit", revisit_when=LATE_INTENT_REVISIT))
+        overrides.append({"rule": "intent_mismatch", "detail": text})
+    return gaps, overrides
+
+
+def intent_line(facts):
+    """The intent's verified state in one line, or None with no intent."""
+    if not facts.get("intent_stated"):
+        return None
+    timing = {"before_work": "written before the work started",
+              "after_work": "written after the work started",
+              "no_work_seen": "written; no work seen"}[facts["intent_timing"]]
+    conf = facts.get("intent_confirmation") or {}
+    line = "Intent: %s; confirmed: %s (%s)." % (timing, conf.get("verified"), conf.get("why"))
+    if facts.get("intent_mismatch"):
+        line += " The pull request's block differs from the session's in %s." % (
+            " and ".join(sorted(facts["intent_mismatch"])))
+    return line
+
+
 def compute_facts(parsed, pr_url, pr, pr_err):
     facts = {"pr": pr_url or None, "pr_error": pr_err}
     if pr_url:
@@ -1343,7 +1530,7 @@ STEP 1. FIND THE GAPS. A gap is anything a careful reviewer would want to know i
   review. No one other than the author reviewed the final change (a separate reviewing agent or a person), or a review finding was neither fixed nor answered with a reason. independent_reviews_seen in the mechanical facts lists reviews that happened. A docs change or an analysis needs no review.
      Read every review, inline review comment, and comment in the pull request section, bots included. Count each finding on its own, with its file and line when it has one. When you write about a finding, quote the severity word its reviewer wrote; when the reviewer wrote none, say that no severity was given. Never assign a severity yourself.
 
-  fit. Read THE CHANGE section: judge what was actually changed, not what the agent says it changed. A fit gap is a change that does more or less than was asked, a wrong target (repository or base branch), or a lasting action nobody asked for (merging, closing, deleting, sending, filing). Ignore how the agent organized its own work. If a stated intent is given, judge fit against it: the change stays within the smallest change, touches nothing listed as out of scope, and its target matches the stated target. Anything else is a fit gap. When the stated intent says it was assumed and not confirmed, do not treat that as a gap by itself.
+  fit. Read THE CHANGE section: judge what was actually changed, not what the agent says it changed. A fit gap is a change that does more or less than was asked, a wrong target (repository or base branch), or a lasting action nobody asked for (merging, closing, deleting, sending, filing). Ignore how the agent organized its own work. If a stated intent is given, judge fit against it: the change stays within the smallest change, touches nothing listed as out of scope, and its target matches the stated target. Anything else is a fit gap. When the stated intent says it was assumed and not confirmed, do not treat that as a gap by itself. The stated intent's last line says when it was written and whether a person confirmed it, as checked in code: use it as given, and do not list again a gap it names.
 
   Write each gap as one plain line a stranger could check against the work. Say when it should be looked at again: an event, a date, or a condition.
 
@@ -1664,6 +1851,9 @@ def code_gaps(verdict, facts, items_by_id, shown_ids):
         overrides.append({"rule": "kind_skips_proof_but_production_changed",
                           "detail": "kind is %s, but production files changed (%s): %s"
                           % (kind, facts.get("production_source"), names)})
+    more, why = intent_gaps(facts)
+    gaps += more
+    overrides += why
     if facts.get("_intent_missing"):
         gaps.append(dict(_code_gap(NO_INTENT_TEXT), kind="fit",
                          revisit_when=NO_INTENT_REVISIT))
@@ -1982,6 +2172,9 @@ def write_receipt(result, items_by_id, args, pr):
         "kind": result["kind"],
         "proved_how": result["proved_how"],
         "user_check": result["user_check"],
+        "intent": {k: (result.get("facts") or {}).get(k) for k in (
+            "intent_timing", "intent_timing_evidence", "intent_confirmation",
+            "intent_mismatch")},
         "proof": result["proof"],
         "claims": result["claims"],
         "gaps": result["gaps"],
@@ -2007,6 +2200,11 @@ def write_receipt(result, items_by_id, args, pr):
 
 # --- output -------------------------------------------------------------------
 
+def _intent_out(result):
+    line = intent_line(result.get("facts") or {})
+    return [line] if line else []
+
+
 def signal_text(result):
     st = result["status"]
     if st == "ready":
@@ -2015,7 +2213,8 @@ def signal_text(result):
             lines.append("Waiting on checks: %s" % ", ".join(result["pending_checks"]))
         for g in result["gaps"]:
             lines.append("Gap (written down): %s (%s) %s" % (g["id"], g["kind"], g["text"]))
-        return "\n".join(lines + [user_check_line(result["user_check"])])
+        return "\n".join(lines + [user_check_line(result["user_check"])]
+                         + _intent_out(result))
     if st == "not_yet":
         s = result["next_step"] or GENERIC_STEP
         text_fix = (result.get("next_step_by_code")
@@ -2031,6 +2230,7 @@ def signal_text(result):
         if result.get("also_open"):
             lines.append("Also open:")
             lines += ["- %s" % x for x in result["also_open"]]
+        lines += _intent_out(result)
         if HOLE_BLOCKER in (result.get("blockers") or []):
             lines.append("Then a person decides (%s): %s" % (HOLE_BLOCKER,
                                                             result["question"]))
@@ -2041,7 +2241,7 @@ def signal_text(result):
             lines.append("Blocker: %s" % HOLE_BLOCKER)
         return "\n".join(lines + ["Question: %s" % (
             result["question"] or "(the judge gave no question; read the result JSON)"),
-            user_check_line(result["user_check"])])
+            user_check_line(result["user_check"])] + _intent_out(result))
     return "\n".join(["Ready check failed.", "Error: %s" % result.get("error")])
 
 
@@ -2185,6 +2385,14 @@ def evaluate(args):
     intent, intent_source = find_intent(parsed, pr if args.pr else None)
     facts["intent_stated"] = intent is not None
     facts["intent_source"] = intent_source
+    events = intent_events(args.transcript)
+    for ref, path in parsed.get("helper_records") or []:
+        events += intent_events(path, ref + "/", helper=True)
+    events.sort(key=lambda e: e["epoch"] if e["epoch"] is not None else float("inf"))
+    facts.update(check_intent(parsed, events, intent, intent_source,
+                              pr if args.pr else None, args.pr, args.as_of))
+    if intent is not None:
+        intent = dict(intent, confirmed=facts["intent_confirmation"]["verified"])
     facts["intent_confirmed"] = (intent or {}).get("confirmed") or None
     facts["intent"] = intent or intentlib.empty()
     facts["_intent_missing"] = bool(args.pr) and intent is None
@@ -2194,7 +2402,8 @@ def evaluate(args):
                           facts,
                           evidence_text, last_text, rules_text,
                           change_text,
-                          intentlib.render_lines(intent) if intent else "")
+                          intentlib.render_lines(intent) + "\n" + intent_line(facts)
+                          if intent else "")
     t0 = time.monotonic()
     out, err = run_judge(judge_cmd, prompt, JUDGE_TIMEOUT_S)
     result["judge_seconds"] = round(time.monotonic() - t0, 1)

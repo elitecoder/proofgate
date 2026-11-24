@@ -91,9 +91,13 @@ def test_found_in_the_pr_body(tmp_path):
     r, res, prompt = _run(tmp_path, ["--pr", PR], transcript=tr, gh=gh)
     f = res["facts"]
     assert f["intent_stated"] is True and f["intent_source"] == "pr"
-    assert f["intent_confirmed"] == "yes"
+    assert f["intent_confirmed"] == "assumed"
+    assert f["intent_confirmation"]["claimed"] == "yes"
     assert f["intent"]["goal"] == "let a person save the table as a CSV file"
-    assert r.returncode == 0, res["overrides"]
+    assert f["intent_mismatch"] == {"goal": {
+        "pr": "let a person save the table as a CSV file",
+        "transcript": "from the transcript"}}
+    assert r.returncode == 1 and res["blockers"] == ["undocumented_gaps"]
 
 
 def test_pr_without_a_block_falls_back_to_the_transcript(tmp_path):
@@ -140,7 +144,8 @@ def test_not_found_facts_and_no_section(tmp_path):
 def test_section_sits_right_after_the_pr_section(tmp_path):
     rules = tmp_path / "rules.txt"
     rules.write_text("Target the dev branch.")
-    tr = _session(tmp_path, [("text", _intent("save as CSV", confirmed="yes"), 1)])
+    tr = _session(tmp_path, [("text", _intent("save as CSV", confirmed="yes"), 1),
+                             ("user", "Yes, that's the plan.", 2)])
     _, _, prompt = _run(tmp_path, ["--rules", rules], transcript=tr)
     pos = [prompt.index(x) for x in ("=== PULL REQUEST ===", "=== STATED INTENT ===",
                                      "=== RULES THE PERSON GAVE ===", "=== TASK ===")]
@@ -148,7 +153,8 @@ def test_section_sits_right_after_the_pr_section(tmp_path):
     sec = prompt[pos[1]:pos[2]]
     assert sec == ("=== STATED INTENT ===\n- Goal: save as CSV\n- Smallest change: one "
                    "handler\n- Out of scope: the importer\n- Target: example/app into "
-                   "main\n- Confirmed: yes\n\n")
+                   "main\n- Confirmed: yes\nIntent: written before the work started; "
+                   "confirmed: yes (a person wrote at L3, after the block at L2).\n\n")
 
 
 def test_prompt_intent_sentences():
@@ -159,7 +165,9 @@ def test_prompt_intent_sentences():
             "judge fit against it: the change stays within the smallest change, touches "
             "nothing listed as out of scope, and its target matches the stated target. "
             "Anything else is a fit gap. When the stated intent says it was assumed and "
-            "not confirmed, do not treat that as a gap by itself.\n") in p
+            "not confirmed, do not treat that as a gap by itself. The stated intent's last "
+            "line says when it was written and whether a person confirmed it, as checked "
+            "in code: use it as given, and do not list again a gap it names.\n") in p
 
 
 # --- the code-made gap ------------------------------------------------------------

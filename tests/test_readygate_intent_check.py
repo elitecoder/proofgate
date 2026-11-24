@@ -1,0 +1,196 @@
+"""Ready check: code checks the Intent block's timing, its confirmation, and
+whether the pull request's block matches the session's. No model decides."""
+import json
+
+from test_readygate_helpers import (
+    check_run, fake_gh, judge_cmd, make_transcript, pr_json, ready_check as rc,
+    run_ready, ts, verdict)
+from test_readygate_helper_records import make_helper
+import intent as intentlib
+
+PR = "https://github.com/example/app/pull/7"
+
+
+def block(goal="let a person save the table as a CSV file", confirmed="yes",
+          target="example/app into main"):
+    return "\n".join([
+        "## Intent", intentlib.BLOCK_START, "- Goal: %s" % goal,
+        "- Smallest change: one export handler", "- Out of scope: the importer",
+        "- Target: %s" % target, "- Confirmed: %s" % confirmed, intentlib.BLOCK_END])
+
+
+def _write(path, content, minute, tid):
+    return [("raw", {"type": "assistant", "timestamp": ts(minute), "message": {
+                "role": "assistant", "content": [{"type": "tool_use", "id": tid,
+                                                  "name": "Write", "input": {
+                                                      "file_path": path,
+                                                      "content": content}}]}}),
+            ("raw", {"type": "user", "timestamp": ts(minute), "message": {
+                "role": "user", "content": [{"type": "tool_result", "tool_use_id": tid,
+                                             "content": "ok"}]}})]
+
+
+def _not_a_person(minute):
+    return [("raw", {"type": "user", "timestamp": ts(minute), "message": {
+                "role": "user", "content": "<system-reminder>yes</system-reminder>"}}),
+            ("raw", {"type": "user", "timestamp": ts(minute), "promptSource": "system",
+                     "message": {"role": "user", "content": "yes, go ahead"}}),
+            ("raw", {"type": "user", "timestamp": ts(minute), "isMeta": True,
+                     "message": {"role": "user", "content": "yes"}}),
+            ("raw", {"type": "user", "timestamp": ts(minute), "isSidechain": True,
+                     "message": {"role": "user", "content": "yes"}})]
+
+
+def _go(tmp_path, items, extra=(), gh=None, pr=None):
+    tr = make_transcript(tmp_path / "s.jsonl", [("user", "Add export.", 0)] + items)
+    if pr is not None:
+        gh = gh or fake_gh(tmp_path, pr)
+        extra = ["--pr", PR] + list(extra)
+    out = tmp_path / "r.json"
+    r = run_ready(["--transcript", tr, "--out", out, "--judge-cmd",
+                   judge_cmd(tmp_path, verdict(evidence=["E1"]))] + list(extra),
+                  tmp_path / "data", gh)
+    return r, json.loads(out.read_text())
+
+
+RUN = ("bash", "./export.sh --real", True, "wrote out.csv", 9)
+
+
+def test_a_block_before_the_first_edit_is_before_work(tmp_path):
+    _, res = _go(tmp_path, [("text", block(), 1), ("user", "Yes, go.", 2),
+                            ("edit", "/repo/src/export.py", 5), RUN])
+    f = res["facts"]
+    assert f["intent_timing"] == "before_work"
+    assert f["intent_timing_evidence"] == {"intent": "L2", "work": "L4",
+                                           "work_path": "/repo/src/export.py"}
+    assert f["intent_confirmation"] == {"claimed": "yes", "verified": "yes",
+                                        "why": "a person wrote at L3, after the block at L2",
+                                        "evidence": "L3"}
+    assert f["intent_confirmed"] == "yes"
+    assert not [o for o in res["overrides"] if o["rule"] == "late_intent"]
+
+
+def test_a_block_after_the_first_edit_is_late_and_not_confirmed(tmp_path):
+    r, res = _go(tmp_path, [("edit", "/repo/src/export.py", 1), ("text", block(), 3),
+                            ("user", "Yes, that's it.", 4), RUN])
+    f = res["facts"]
+    assert f["intent_timing"] == "after_work"
+    assert f["intent_confirmed"] == "assumed"
+    assert f["intent_confirmation"]["why"] == "the block was written after the work started"
+    text = ("The Intent block was written after the work started (first edit to "
+            "/repo/src/export.py at L2, block at L4), so it can't show that the work "
+            "matches what was asked.")
+    [g] = [g for g in res["gaps"] if g["text"] == text]
+    assert (g["kind"], g["documented"], g["source"]) == ("fit", False, "code")
+    assert "late_intent" in [o["rule"] for o in res["overrides"]]
+    assert res["blockers"] == ["undocumented_gaps"]
+    assert ("Intent: written after the work started; confirmed: assumed (the block was "
+            "written after the work started).") in r.stdout.splitlines()
+
+
+def test_no_edit_is_no_work_seen_and_no_block_is_none(tmp_path):
+    _, res = _go(tmp_path, [("text", block(), 1), RUN])
+    assert res["facts"]["intent_timing"] == "no_work_seen"
+    _, res = _go(tmp_path, [("edit", "/repo/src/export.py", 1), RUN])
+    assert res["facts"]["intent_timing"] == "none"
+    assert res["facts"]["intent_timing_evidence"] is None
+
+
+def test_scratch_and_notes_writes_and_the_block_file_are_not_work(tmp_path):
+    items = (_write("/tmp/plan.md", "scratch", 1, "w1")
+             + _write("/repo/notes/today.md", "notes", 2, "w2")
+             + _write("/repo/INTENT.md", block(), 3, "w3")
+             + [("edit", "/repo/src/export.py", 5), RUN])
+    _, res = _go(tmp_path, items)
+    f = res["facts"]
+    assert f["intent_timing"] == "before_work"
+    assert f["intent_timing_evidence"]["work_path"] == "/repo/src/export.py"
+
+
+def test_with_a_pr_only_its_files_are_work(tmp_path):
+    items = [("edit", "/repo/tools/helper.py", 1), ("text", block(), 2),
+             ("user", "Yes.", 3), ("edit", "/repo/src/export.py", 5), RUN]
+    _, res = _go(tmp_path, items, pr=pr_json([check_run("unit")], body="Adds export."))
+    assert res["facts"]["intent_timing"] == "before_work"
+    assert res["facts"]["intent_timing_evidence"]["work_path"] == "/repo/src/export.py"
+
+
+def test_a_helpers_edit_counts_as_work(tmp_path):
+    items = [("agent", "write the handler", True, "done", 1), ("text", block(), 4), RUN]
+    make_helper(tmp_path / "s" / "subagents", "aa1", "toolu_1",
+                [("edit", "/repo/src/export.py", 2)])
+    _, res = _go(tmp_path, items)
+    f = res["facts"]
+    assert f["intent_timing"] == "after_work"
+    assert f["intent_timing_evidence"]["work"] == "E1/L1"
+
+
+def test_only_a_persons_message_confirms(tmp_path):
+    _, res = _go(tmp_path, [("user", "Sounds good.", 1), ("text", block(), 2)]
+                 + _not_a_person(3) + [("edit", "/repo/src/export.py", 5), RUN])
+    c = res["facts"]["intent_confirmation"]
+    assert c["verified"] == "assumed" and c["evidence"] is None
+    assert c["why"] == "no message from a person came after the block first appeared"
+
+
+def test_a_block_only_in_the_pr_cannot_be_confirmed(tmp_path):
+    _, res = _go(tmp_path, [("edit", "/repo/src/export.py", 5), ("user", "ok", 6), RUN],
+                 pr=pr_json([check_run("unit")], body=block()))
+    f = res["facts"]
+    assert f["intent_source"] == "pr" and f["intent_timing"] == "before_work"
+    assert f["intent_timing_evidence"]["intent"] == "PR text at %s" % ts(0)
+    assert f["intent_confirmation"]["why"] == (
+        "the block is only in the pull request text, and no transcript shows it, so a "
+        "yes can't be checked")
+
+
+def test_the_pr_history_dates_a_block_added_later(tmp_path):
+    edits = json.dumps({"data": {"repository": {"pullRequest": {"userContentEdits": {
+        "pageInfo": {"hasNextPage": False, "endCursor": None},
+        "nodes": [{"editedAt": ts(20), "diff": block()},
+                  {"editedAt": ts(0), "diff": "Adds export."}]}}}}})
+    pr = pr_json([check_run("unit")], body=block())
+    _, res = _go(tmp_path, [("edit", "/repo/src/export.py", 5), RUN], pr=pr,
+                 gh=fake_gh(tmp_path, pr, body_edits=edits))
+    f = res["facts"]
+    assert f["intent_timing"] == "after_work"
+    assert f["intent_timing_evidence"]["intent"] == "PR text at %s" % ts(20)
+
+
+def test_as_of_ignores_what_came_later(tmp_path):
+    tr_items = [("text", block(), 1), ("edit", "/repo/src/export.py", 2),
+                ("user", "yes", 30)]
+    tr = make_transcript(tmp_path / "s.jsonl", [("user", "Add export.", 0)] + tr_items)
+    events = rc.intent_events(str(tr))
+    f = rc.check_intent({"blobs": [block()]}, events, intentlib.parse(block()),
+                        "transcript", None, None, ts(10))
+    assert f["intent_timing"] == "before_work"
+    assert f["intent_confirmation"]["verified"] == "assumed"
+    f = rc.check_intent({"blobs": [block()]}, events, intentlib.parse(block()),
+                        "transcript", None, None, ts(40))
+    assert f["intent_confirmation"]["verified"] == "yes"
+
+
+def test_a_pr_block_that_differs_from_the_session_is_a_fit_gap(tmp_path):
+    items = [("text", block(target="example/app into dev"), 1), ("user", "yes", 2),
+             ("edit", "/repo/src/export.py", 5), RUN]
+    _, res = _go(tmp_path, items, pr=pr_json([check_run("unit")], body=block()))
+    f = res["facts"]
+    assert f["intent_mismatch"] == {"target": {"pr": "example/app into main",
+                                               "transcript": "example/app into dev"}}
+    text = ("The Intent block in the pull request doesn't match the session's: Target "
+            "\"example/app into main\" in the pull request, \"example/app into dev\" in "
+            "the session.")
+    assert [g["kind"] for g in res["gaps"] if g["text"] == text] == ["fit"]
+
+
+def test_the_receipt_records_the_intent_checks(tmp_path):
+    r, res = _go(tmp_path, [("text", block(), 1), ("user", "Yes, go.", 2),
+                            ("edit", "/repo/src/export.py", 5), RUN])
+    assert r.returncode == 0, r.stdout + r.stderr
+    rec = json.loads(open(res["receipt"]).read())
+    assert rec["intent"]["intent_timing"] == "before_work"
+    assert rec["intent"]["intent_confirmation"]["verified"] == "yes"
+    assert r.stdout.splitlines()[-1] == (
+        "Intent: written before the work started; confirmed: yes (a person wrote at L3, "
+        "after the block at L2).")

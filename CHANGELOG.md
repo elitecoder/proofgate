@@ -64,6 +64,16 @@ All notable changes to proofgate are documented here. Format follows
 - The judge counts a successful check on the head commit as support for a claim
   that a suite, lint, or build passes, when the check names that suite. The facts
   name that commit in `checks.head`.
+- **Code checks the Intent block, not the session's word.** The facts gain
+  `intent_timing` (`before_work`, `after_work`, `no_work_seen`, or `none`) with
+  where the block and the first edit to a file under work appear, by the session or
+  a helper. A block written after the work started reads as `Confirmed: assumed`
+  and adds a `fit` gap. `Confirmed: yes` counts only when a person's message follows
+  the block; a block only in the PR text reads as `assumed`. When the PR's block
+  and the session's differ in Goal or Target, `intent_mismatch` records both and a
+  `fit` gap quotes them. The verified state shows in the prompt, the signal, and
+  the receipt, and the `/intent` skill says to write the block before the first
+  edit.
 - **Every verdict pins the user check.** The judge reports `user_check`: what a
   person using the change expects, what was actually run, whether they match
   (`yes`, `partly`, or `no`), and the run that's missing. When they don't match

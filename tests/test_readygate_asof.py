@@ -336,5 +336,5 @@ def test_without_as_of_the_text_history_is_not_read(tmp_path):
     run_ready(["--transcript", _session(tmp_path), "--pr", PR, "--judge-cmd",
                judge_cmd(tmp_path, verdict(evidence=["E1"])), "--out", out],
               tmp_path / "data", gh)
-    assert "graphql" not in _gh_log(tmp_path)
+    assert "RENAMED_TITLE_EVENT" not in _gh_log(tmp_path)
     assert "as_of_body_source" not in json.loads(out.read_text())["facts"]

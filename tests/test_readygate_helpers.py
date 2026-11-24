@@ -209,6 +209,6 @@ def pr_json(checks, commits=None, **over):
          "statusCheckRollup": checks, "reviewDecision": "APPROVED",
          "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
          "headRefOid": "abc1234def5678", "baseRefName": "main",
-         "isDraft": False, "reviews": [], "comments": []}
+         "isDraft": False, "reviews": [], "comments": [], "createdAt": ts(0)}
     p.update(over)
     return p

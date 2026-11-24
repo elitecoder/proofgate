@@ -536,7 +536,42 @@ record. So the session writes an Intent block before it changes anything (the
 - `pg-ready` looks in the PR body first. If the block isn't there, it takes the last
   block in any assistant message or `Write` or `Edit` content in the transcript.
 - The facts carry `intent_stated`, `intent_source` (`pr`, `transcript`, or null),
-  `intent_confirmed` (`yes`, `assumed`, or null), and `intent` (the five fields).
+  `intent_confirmed` (`yes`, `assumed`, or null, as code verified it), and `intent`
+  (the five fields, with `confirmed` as verified).
+- Code checks the block's timing; the model isn't asked. It reads the main
+  transcript and each helper record it found, in time order, up to `--as-of` when
+  given:
+  - The block's first appearance is the first filled block in assistant text or in
+    `Write`, `Edit`, `MultiEdit`, or `NotebookEdit` content. A block only in the PR
+    text dates from the first PR body version in its edit history that holds it, or
+    from the PR's creation. A block with no date counts as written at the judged
+    moment.
+  - The first change to a file under work is the first edit that isn't the block
+    itself. With a PR, that's an edit to one of the PR's files, by the session or a
+    helper. Without one, it's an edit outside temp folders (`/tmp/`, `/var/folders/`)
+    and outside any folder named `generated-docs`, `reports`, `report`, `notes`,
+    `scratch`, or `scratchpad`. Tests and docs count as work, so a change that
+    starts with a test still needs its block first.
+  - `intent_timing` is `before_work`, `after_work`, `no_work_seen`, or `none`, and
+    `intent_timing_evidence` gives the block's and the edit's place: `L<n>` for a
+    transcript line, `E<n>/L<n>` for a line in the record of the helper launched in
+    `E<n>`, or `PR text at <time>`.
+- `after_work` adds a `fit` gap: "The Intent block was written after the work started
+  (…), so it can't show that the work matches what was asked." Code records
+  `late_intent`, and the block reads as `Confirmed: assumed`.
+- `Confirmed: yes` counts only when a person wrote after the block first appeared and
+  by the judged moment. A person's message is a `user` line that isn't sidechain,
+  `isMeta`, a compact summary, or `promptSource: system`, holds no tool result, and
+  doesn't start with a task notification, a command, hook output, or a system
+  reminder. Helper records never count. A block only in the PR text can't be
+  checked, so it reads as `assumed`. `intent_confirmation` records the claimed and
+  verified values, the reason, and the person's line.
+- When the PR body's block and the transcript's last block differ in Goal or Target,
+  `intent_mismatch` records both values, and code adds a `fit` gap that quotes them
+  and records `intent_mismatch`.
+- The prompt's stated intent ends with a line that gives this verified state, and the
+  same line ends the signal. The receipt records the timing, the confirmation, and
+  any mismatch.
 - When there's a block, the prompt shows it under `=== STATED INTENT ===`, right after
   the PR section. The judge treats a change beyond the smallest change, anything out
   of scope, or a different target as a fit gap. An assumed intent isn't a gap by
