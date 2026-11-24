@@ -64,6 +64,14 @@ All notable changes to proofgate are documented here. Format follows
 - The judge counts a successful check on the head commit as support for a claim
   that a suite, lint, or build passes, when the check names that suite. The facts
   name that commit in `checks.head`.
+- `pg-ready` takes the intent only from the session's own statement: the main
+  session's text, edits, or command output, not a helper's record, a test run, or a
+  temp or scratch path. Of those, the last block before the first edit to the work
+  wins, else the first after it.
+- With a PR given, `pg-ready` marks the evidence that concerns that PR (`IN PR`,
+  `pr_scope`) and judges the PR's work only. Proof, a user check, or a supported
+  claim that rests only on other work in the session doesn't count for the PR, and
+  the judge names the other work in `other_work`.
 - `pg-ready` finds an Intent block that a command printed, in the session or a
   helper, and records `intent_source: tool_output`. The last filled block on the
   record wins, whatever wrote it. A command that only reads something back (a file

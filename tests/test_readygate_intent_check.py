@@ -240,15 +240,20 @@ def test_the_last_block_wins_whoever_wrote_it(tmp_path):
         "transcript", "second goal")
 
 
-def test_a_block_a_helpers_command_printed_counts(tmp_path):
+def test_a_block_a_helper_printed_is_not_the_sessions_intent(tmp_path):
     make_helper(tmp_path / "s" / "subagents", "aa1", "toolu_1",
-                [("bash", "./bin/start-run", True, block(), 2)])
+                [("bash", "./bin/start-run", True, block(), 2),
+                 ("text", block(goal="a helper's own goal"), 3)])
     _, res = _go(tmp_path, [("agent", "start the run", True, "started", 1),
                             ("edit", "/repo/src/export.py", 5), RUN])
     f = res["facts"]
-    assert f["intent_source"] == "tool_output"
-    assert f["intent_timing"] == "before_work"
-    assert f["intent_timing_evidence"]["intent"] == "E1/L2"
+    assert f["intent_stated"] is False and f["intent_source"] is None
+    assert f["intent_timing"] == "none"
+    _, res = _go(tmp_path, [("agent", "start the run", True, "started", 1),
+                            ("text", block(), 4), ("edit", "/repo/src/export.py", 5), RUN])
+    f = res["facts"]
+    assert (f["intent_source"], f["intent_timing"]) == ("transcript", "before_work")
+    assert f["intent_timing_evidence"]["intent"] == "L4"
 
 
 def test_a_file_read_tool_result_is_not_a_source(tmp_path):
@@ -278,8 +283,39 @@ def test_a_sample_block_printed_early_does_not_date_a_late_intent(tmp_path):
     _, res = _go(tmp_path, [
         ("bash", "./bin/intent-tool render --goal 'a sample goal'", True,
          block(goal="a sample goal"), 1),
-        ("edit", "/repo/src/export.py", 2), ("text", block(), 4), RUN])
+        ("edit", "/repo/src/export.py", 2), ("text", block(), 4), RUN],
+        pr=pr_json([check_run("unit")], body=block()))
     f = res["facts"]
+    assert f["intent_source"] == "pr"
     assert f["intent"]["goal"] == "let a person save the table as a CSV file"
     assert f["intent_timing"] == "after_work"
     assert f["intent_timing_evidence"]["intent"] == "L6"
+
+
+
+def test_the_block_before_the_work_wins_over_a_later_one(tmp_path):
+    _, res = _go(tmp_path, [("text", block(goal="the goal asked for"), 1),
+                            ("edit", "/repo/src/export.py", 2),
+                            ("text", block(goal="the goal the work turned into"), 4), RUN])
+    f = res["facts"]
+    assert f["intent"]["goal"] == "the goal asked for"
+    assert f["intent_timing"] == "before_work"
+    _, res = _go(tmp_path, [("edit", "/repo/src/export.py", 1),
+                            ("text", block(goal="first after the work"), 2),
+                            ("text", block(goal="second after the work"), 4), RUN])
+    assert res["facts"]["intent"]["goal"] == "first after the work"
+    _, res = _go(tmp_path, [("text", block(goal="first"), 1),
+                            ("text", block(goal="second"), 2), RUN])
+    assert res["facts"]["intent"]["goal"] == "second"
+
+
+def test_a_test_run_or_a_scratch_path_is_not_an_intent(tmp_path):
+    for cmd in ("python3 -m pytest tests/test_intent_tool.py -q",
+                "cd /tmp/try && ./bin/start-run --task 'New ask'",
+                "./bin/start-run --repo /var/folders/x/scratch-repo"):
+        _, res = _go(tmp_path, [("bash", cmd, True, block(goal="New ask"), 1),
+                                ("edit", "/repo/src/export.py", 5), RUN])
+        assert res["facts"]["intent_stated"] is False, cmd
+    _, res = _go(tmp_path, _write("/private/tmp/try/INTENT.md", block(), 1, "w1")
+                 + [("edit", "/repo/src/export.py", 5), RUN])
+    assert res["facts"]["intent_stated"] is False

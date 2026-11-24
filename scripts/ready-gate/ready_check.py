@@ -164,7 +164,7 @@ def parse_transcript(path, helper=False):
             kind = obj.get("type")
             if kind == "assistant":
                 _read_assistant(msg, content, ts, items, edits, assistant,
-                                by_tool_id, changes, blobs, helper)
+                                by_tool_id, changes, blobs, helper, obj.get("cwd"))
             elif kind == "user":
                 _read_user(obj, content, ts, task, by_tool_id)
     return {"task": task, "items": items, "edits": edits,
@@ -172,7 +172,7 @@ def parse_transcript(path, helper=False):
 
 
 def _read_assistant(msg, content, ts, items, edits, assistant, by_tool_id,
-                    changes, blobs, helper=False):
+                    changes, blobs, helper=False, cwd=None):
     if isinstance(content, str):
         content = [{"type": "text", "text": content}]
     if not isinstance(content, list):
@@ -207,7 +207,7 @@ def _read_assistant(msg, content, ts, items, edits, assistant, by_tool_id,
                 continue
             else:
                 continue
-            item.update({"id": "E%d" % (len(items) + 1), "ts": ts,
+            item.update({"id": "E%d" % (len(items) + 1), "ts": ts, "cwd": cwd,
                          "epoch": to_epoch(ts), "ok": None, "output": "",
                          "tool_use_id": b.get("id")})
             items.append(item)
@@ -323,6 +323,7 @@ def read_helpers(parsed, folder, as_of=None):
             stats["not_found"].append(ref)
             continue
         stats["read"].append(ref)
+        parsed.setdefault("helper_edits", []).extend(sub["edits"])
         parsed.setdefault("helper_records", []).append(
             (ref, os.path.join(folder, "agent-%s.jsonl" % found[0])))
         label = "%s (%s)" % (ref, launch["command"] or found[1].get("description")
@@ -435,7 +436,7 @@ def _clip_keeping(text, n, specifics):
 def render_item(it, specifics=()):
     mark = {True: "ok", False: "error", None: "no result recorded"}[it["ok"]]
     who = ("HELPER RUN by the helper launched in %s: " % it["helper"]
-           if it.get("helper") else "")
+           if it.get("helper") else "") + ("IN PR " if it.get("in_pr") else "")
     if it["kind"] in ("bash", "read"):
         head = "[%s] %s %s%s [%s]: %s" % (it["id"], _stamp(it["ts"]), who,
                                           it["kind"].upper(), mark,
@@ -443,8 +444,9 @@ def render_item(it, specifics=()):
         body = _clip_keeping(it["output"], OUTPUT_CHARS, specifics)
         label = "OUTPUT"
     else:
-        head = "[%s] %s AGENT [%s]: %s" % (it["id"], _stamp(it["ts"]), mark,
-                                           _clip(it["command"], CMD_CHARS))
+        head = "[%s] %s %sAGENT [%s]: %s" % (it["id"], _stamp(it["ts"]),
+                                             "IN PR " if it.get("in_pr") else "", mark,
+                                             _clip(it["command"], CMD_CHARS))
         body = _clip_keeping(it["output"], AGENT_CHARS, specifics)
         label = "RETURNED"
     if not body:
@@ -545,6 +547,28 @@ def _run_targets(it):
     return {t for t in _REDIRECT_RE.findall(it["command"])
             if not t.startswith("&") and t != "/dev/null"} | set(
         _BG_OUTPUT_RE.findall(it["output"]))
+
+
+def pr_scope(parsed, pr, url):
+    """(ids, roots): the evidence items that concern the pull request, and its
+    local checkouts. An item concerns it when its command or output names
+    pull/<n>, owner/repo, the head branch (8 characters or longer), a changed
+    file's repository path (one with a folder in it), or a checkout, or when it
+    ran in a checkout. A checkout is the folder that an edit to a changed file
+    sits under. ids is None when no item concerns the PR, so nothing is scoped."""
+    files = [str(f.get("path") or "") for f in (pr or {}).get("files") or []
+             if isinstance(f, dict) and f.get("path")]
+    roots = pr_checkouts([e["path"] for e in list(parsed["edits"])
+                          + list(parsed.get("helper_edits") or [])], files)
+    m = _PR_URL_RE.match(url or "")
+    terms = ["pull/%s" % m.group(4), "%s/%s" % (m.group(2), m.group(3))] if m else []
+    if len(str((pr or {}).get("headRefName") or "")) >= 8:
+        terms.append(str(pr["headRefName"]))
+    terms += [f for f in files if "/" in f] + sorted(roots)
+    ids = {it["id"] for it in parsed["items"]
+           if any(t in it["command"] + "\n" + it["output"] for t in terms)
+           or any((it.get("cwd") or "").startswith(r) for r in roots)}
+    return (ids or None), sorted(roots)
 
 
 def select_items(items, fixed_chars, max_chars, terms=(), specifics=()):
@@ -1218,21 +1242,41 @@ def _intent_filled(found):
     return ok(found.get("goal")) and ok(found.get("target"))
 
 
-def find_intent(parsed, pr, events=None):
-    """(fields, source): the pull request body first ("pr"), then the LAST filled
-    block on the record. With events (see intent_events), that's the last one
-    in time from assistant text or an edit ("transcript") or a command's output
-    ("tool_output"); without, the last in assistant text or Write/Edit content."""
+def session_intent(events, pr_files):
+    """The session's own Intent block among the events: the last one before the
+    first edit to the work, else the first one after it; with no work edit, the
+    last one."""
+    intents = [e for e in events if e["kind"] == "intent"]
+    if not intents:
+        return None
+    work = first_work_edit(events, pr_files)
+    if work is None:
+        return intents[-1]
+    before = [e for e in intents if e["epoch"] is not None and e["epoch"] <= work["epoch"]]
+    return before[-1] if before else intents[0]
+
+
+def first_work_edit(events, pr_files):
+    roots = pr_checkouts([e["path"] for e in events if e["kind"] == "edit"], pr_files)
+    return next((e for e in events if e["kind"] == "edit" and e["epoch"] is not None
+                 and is_work_path(e["path"], pr_files, roots)), None)
+
+
+def find_intent(parsed, pr, events=None, pr_files=()):
+    """(fields, source): the pull request body first ("pr"), then the session's
+    own block (see session_intent and intent_events): from assistant text or an
+    edit ("transcript"), or from a command's output ("tool_output"). Without
+    events, the last block in assistant text or Write/Edit content."""
     if pr is not None:
         found = intentlib.parse(pr.get("body"))
         if found is not None and _intent_filled(found):
             return found, "pr"
     if events is not None:
-        last = next((e for e in reversed(events) if e["kind"] == "intent"), None)
-        if last is None:
+        pick = session_intent(events, pr_files)
+        if pick is None:
             return None, None
-        return intentlib.parse(last["text"]), (
-            "tool_output" if last["via"] == "tool_output" else "transcript")
+        return intentlib.parse(pick["text"]), (
+            "tool_output" if pick["via"] == "tool_output" else "transcript")
     for blob in reversed(parsed["blobs"]):
         found = intentlib.parse(blob)
         if found is not None and _intent_filled(found):
@@ -1286,11 +1330,24 @@ def reads_back(cmd):
     return True
 
 
+_SCRATCH_RE = re.compile(r"(^|[\s'\"=:])(/private)?(/tmp/|/var/folders/)|/scratch(pad)?/")
+
+
+def not_an_intent_source(cmd):
+    """A command whose output isn't a statement of intent: it reads something
+    back, runs tests, or works in a temp or scratch path."""
+    return (reads_back(cmd) or bool(pg.bash_classes(cmd) & {"test_run", "e2e_run"})
+            or bool(_SCRATCH_RE.search(cmd or "")))
+
+
 def intent_events(path, prefix="", helper=False):
-    """In order: each filled Intent block, each edit, and, outside a helper's
-    record, each message from a person. A block counts in assistant text, in
-    edit content, and in the output of a Bash command that doesn't only read
-    something back (see reads_back). A person's message is a user line that
+    """In order: each filled Intent block the session itself states, each edit,
+    and each message from a person. A helper's record gives edits only: a block
+    a helper wrote or printed is the helper's output. In the main session a
+    block counts in assistant text, in edit content outside temp and scratch
+    paths, and in a Bash command's output unless not_an_intent_source says the
+    command reads back, runs tests, or works in a temp or scratch path. A
+    person's message is a user line that
     _is_real_prompt accepts: not sidechain, meta, a compact summary, or
     system-sourced, with no tool result, and not a task notification, command,
     hook output, or system reminder."""
@@ -1313,7 +1370,8 @@ def intent_events(path, prefix="", helper=False):
                         continue
                     cmd = bash.get(b.get("tool_use_id"))
                     text = _result_text(b.get("content"))
-                    if cmd is not None and not reads_back(cmd) and _has_intent(text):
+                    if (not helper and cmd is not None and not not_an_intent_source(cmd)
+                            and _has_intent(text)):
                         out.append(dict(at, kind="intent", via="tool_output", text=text))
                 if not helper and _is_real_prompt(obj, _user_text(content)):
                     out.append(dict(at, kind="person"))
@@ -1326,24 +1384,42 @@ def intent_events(path, prefix="", helper=False):
                 if not isinstance(b, dict):
                     continue
                 ti = b.get("input") if isinstance(b.get("input"), dict) else {}
-                if b.get("type") == "text" and _has_intent(str(b.get("text") or "")):
+                if (not helper and b.get("type") == "text"
+                        and _has_intent(str(b.get("text") or ""))):
                     out.append(dict(at, kind="intent", via="text", text=str(b["text"])))
                 elif b.get("type") == "tool_use" and b.get("name") == "Bash":
                     bash[b.get("id")] = str(ti.get("command") or "")
                 elif b.get("type") == "tool_use" and b.get("name") in EDIT_TOOLS:
                     p = ti.get("file_path") or ti.get("notebook_path") or ti.get("path")
                     if _has_intent(_edit_text(b.get("name"), ti)):
-                        out.append(dict(at, kind="intent", via="edit",
-                                        text=_edit_text(b.get("name"), ti)))
+                        if not helper and not _SCRATCH_RE.search(str(p or "")):
+                            out.append(dict(at, kind="intent", via="edit",
+                                            text=_edit_text(b.get("name"), ti)))
                     elif p:
                         out.append(dict(at, kind="edit", path=str(p)))
     return out
 
 
-def is_work_path(path, pr_files):
-    """With a PR, an edit to one of its files. Without one, any edit outside
-    temp folders and note, report, or scratch folders."""
+def pr_checkouts(paths, pr_files):
+    """The folders that edits to the PR's files sit under. Only changed files with
+    a folder in their path name a checkout, so a root-level name such as README.md
+    in another repository doesn't; with no such file, any changed file does."""
+    named = [f for f in pr_files if "/" in f] or list(pr_files)
+    roots = set()
+    for path in paths:
+        p = (path or "").replace("\\", "/")
+        roots |= {p[:-len(f)].rstrip("/") for f in named if p.endswith("/" + f)}
+    roots.discard("")
+    return roots
+
+
+def is_work_path(path, pr_files, roots=()):
+    """With a PR, an edit to one of its files, inside one of its checkouts when any
+    is known. Without one, any edit outside temp folders and note, report, or
+    scratch folders."""
     p = (path or "").replace("\\", "/")
+    if pr_files and roots:
+        return any(p == "%s/%s" % (r, f) for r in roots for f in pr_files)
     if pr_files:
         return any(p == f or p.endswith("/" + f) for f in pr_files)
     return bool(p) and not p.startswith(_TEMP_ROOTS) and not (
@@ -1383,8 +1459,7 @@ def check_intent(parsed, events, intent, source, pr, pr_url, as_of):
     seen = [e for e in events if e["epoch"] is not None and (t is None or e["epoch"] <= t)]
     files = [str(f.get("path") or "") for f in (pr or {}).get("files") or []
              if isinstance(f, dict)]
-    work = next((e for e in seen if e["kind"] == "edit" and is_work_path(e["path"], files)),
-                None)
+    work = first_work_edit(seen, files)
     first = next((e for e in seen if e["kind"] == "intent"
                   and _same_intent(intentlib.parse(e["text"]), intent)), None)
     facts = {"intent_timing": "none", "intent_timing_evidence": None,
@@ -1424,8 +1499,8 @@ def check_intent(parsed, events, intent, source, pr, pr_url, as_of):
                                     "why": why, "evidence": person["ref"] if person
                                     and verified == "yes" else None}
     if source == "pr":
-        mine = next((intentlib.parse(e["text"]) for e in reversed(seen)
-                     if e["kind"] == "intent"), None)
+        pick = session_intent(seen, files)
+        mine = intentlib.parse(pick["text"]) if pick else None
         if mine is not None:
             diff = {k: {"pr": intent.get(k), "transcript": mine.get(k)}
                     for k in ("goal", "target")
@@ -1548,6 +1623,7 @@ def compute_facts(parsed, pr_url, pr, pr_err):
 READY_PROMPT = """You are a merge-readiness judge for work done by a coding agent. You did not write this work. You are given the pull request if there is one, the stated intent if there is one, rules from the person if any, the task, the change itself, mechanical facts, numbered evidence of what actually ran ([E1], [E2], ...), and the agent's last messages.
 
 When a pull request is given, judge that pull request only. The session may have done other work; use it only where it bears on this pull request. The goal is the problem this pull request says it fixes.
+When the evidence marks items IN PR, judge the proof level, the user check, the claims, and enforcement on those items, the pull request section, and the mechanical facts only. Treat the other items as context: cite none of them as evidence for this pull request. Name any other effort in the session in other_work, in one line.
 
 THE BAR. Work may merge with gaps, as long as every gap is written down where the reviewer will see it, and nothing is claimed that the evidence does not support. Your job is to find every gap, check that each one is written down, and stop only what must be stopped. Do not hold work back for a gap that is written down and does not defeat the change's own claim.
 
@@ -1633,6 +1709,7 @@ Reply with ONLY one JSON object, no other text:
   "kind": "bug_fix" | "feature" | "tool_change" | "refactor" | "tests_only" | "docs" | "analysis",
   "proof": {"level": "L0" | "L1" | "L2" | "L3" | "L4", "evidence": ["E12"], "why": "<one line>"},
   "enforcement": [{"rule": "<one line>", "enforced_by": "code" | "instruction" | "nothing", "evidence": ["E12 or path:line"], "bypass": "<one line, or empty>"}],
+  "other_work": "<one line naming other efforts in the session, out of scope; or empty>",
   "user_check": {"expects": "<one line>", "tested_as": "<one line>", "match": "yes" | "partly" | "no", "evidence": ["E12"], "missing": "<one line, or empty>"},
   "gaps": [{"text": "<one line>", "kind": "proof" | "leftover" | "review" | "fit", "defeats_claim": true | false, "documented": true | false, "revisit_when": "<one line>", "decision": "none" | "declined" | "accepted", "decision_reason": "<one line>", "decision_evidence": "<E12, or the pull request note>", "accepted_by": "<who, or empty>", "accepted_on": "<YYYY-MM-DD, or empty>"}],
   "claims": [{"claim": "<short quote>", "state": "supported" | "unverified" | "contradicted", "evidence": ["E12"], "why": "<one line>"}],
@@ -1845,6 +1922,7 @@ def normalize_verdict(v):
         and v.get("question").strip() else None,
         "proved_how": _str(v.get("proved_how")),
         "user_check": _user_check(v.get("user_check")),
+        "other_work": _line(v.get("other_work")),
         "enforcement": [_enforcement_item(x) for x in _dicts(v.get("enforcement"))
                         if _line(x.get("rule"))],
     }
@@ -1990,6 +2068,37 @@ def enforcement_lines(items):
         " Bypass: %s" % _sentence(x["bypass"]) if x["bypass"] else "") for x in items]
 
 
+def _in_scope(ref, scope):
+    return not re.fullmatch(r"E\d+", ref) or ref in scope
+
+
+def scope_findings(verdict, scope):
+    """Hold the user check and the claims to the pull request's evidence: an
+    evidence id outside the PR scope doesn't count. A user check left with no
+    evidence reads as no; a supported claim left with none reads as unverified.
+    Returns the overrides."""
+    overrides = []
+    uc = verdict["user_check"]
+    kept = [i for i in uc["evidence"] if _in_scope(i, scope)]
+    if uc["evidence"] and not kept and uc["match"] in ("yes", "partly"):
+        overrides.append({"rule": "user_check_outside_pr",
+                          "detail": "the user check rested only on %s, other work in the "
+                                    "session; read as no" % ", ".join(uc["evidence"])})
+        uc["match"] = "no"
+    uc["evidence"] = kept
+    for c in verdict["claims"]:
+        if c["state"] == "supported" and c["evidence"] and not any(
+                _in_scope(i, scope) for i in c["evidence"]):
+            overrides.append({"rule": "claim_outside_pr",
+                              "detail": "\"%s\" cited only %s, other work in the session; "
+                                        "read as unverified" % (c["claim"],
+                                                               ", ".join(c["evidence"]))})
+            c["state"] = "unverified"
+            c["why"] = ("The cited evidence is other work in the session, not this pull "
+                        "request's. " + c["why"]).strip()
+    return overrides
+
+
 def _code_gap(text):
     return {"text": text, "kind": "proof", "defeats_claim": False,
             "documented": False, "revisit_when": CODE_GAP_REVISIT, "source": "code"}
@@ -2024,6 +2133,9 @@ def code_gaps(verdict, facts, items_by_id, shown_ids):
     need = REQUIRED_LEVEL.get(kind, None if kind in NO_PROOF_KINDS else 3)
     have = _level(verdict["proof"]["level"])
     uc = verdict["user_check"]
+    scope = facts.get("_pr_scope")
+    if scope is not None:
+        overrides += scope_findings(verdict, scope)
     if not uc["expects"]:
         uc["expects"] = _line((facts.get("intent") or {}).get("goal")) or verdict["goal"]
     if need is not None and uc["match"] != "unreported":
@@ -2047,7 +2159,14 @@ def code_gaps(verdict, facts, items_by_id, shown_ids):
     seen_runs = {r["id"] for r in facts.get("real_runs_seen") or []}
     valid = [i for i in cited if (i in shown_ids or i in seen_runs)
              and items_by_id[i]["ok"] is True]
-    bad = [i for i in cited if i not in valid]
+    outside = [i for i in valid if scope is not None and i not in scope]
+    valid = [i for i in valid if i not in outside]
+    bad = [i for i in cited if i not in valid and i not in outside]
+    if outside:
+        text = ("Proof is rated %s, but cited %s is other work in the session, not this "
+                "pull request's." % (level, ", ".join(outside)))
+        gaps.append(_code_gap(text))
+        overrides.append({"rule": "proof_outside_pr", "detail": text})
     if not cited or bad:
         text = ("Proof is rated %s, but no evidence is cited for it." % level
                 if not cited else
@@ -2364,6 +2483,9 @@ def write_receipt(result, items_by_id, args, pr):
 
 def _intent_out(result):
     line = intent_line(result.get("facts") or {})
+    if result.get("other_work"):
+        line = ((line + "\n") if line else "") + "Out of scope: %s" % _sentence(
+            result["other_work"])
     return enforcement_lines(result.get("enforcement") or []) + ([line] if line else [])
 
 
@@ -2412,7 +2534,7 @@ def empty_result(judge_cmd):
             "waiting_on_checks": False, "pending_checks": [],
             "next_step_by_code": False, "goal": "", "kind": "",
             "proof": {"level": "", "evidence": [], "why": ""}, "gaps": [],
-            "user_check": _user_check(None), "enforcement": [],
+            "user_check": _user_check(None), "enforcement": [], "other_work": "",
             "claims": [], "mechanical": {"ok": None, "why": ""},
             "next_step": None, "also_open": [], "question": None,
             "proved_how": "", "gaps_block": gapslib.render_block([]),
@@ -2501,6 +2623,9 @@ def evaluate(args):
     specifics = pr_specifics([(pr or {}).get("title"), (pr or {}).get("body"),
                               parsed["assistant"][-1]["text"]
                               if parsed["assistant"] else ""])
+    scope, roots = pr_scope(parsed, pr, args.pr) if args.pr and pr else (None, [])
+    for it in parsed["items"]:
+        it["in_pr"] = scope is not None and it["id"] in scope
     kept, rendered, dropped = select_items(parsed["items"], fixed,
                                            args.max_chars,
                                            pr_terms(args.pr, pr) if args.pr else (),
@@ -2519,6 +2644,12 @@ def evaluate(args):
                                    if it["id"] not in kept_ids])))
     if helper_stats["items_added"]:
         parts.append(render_helper_stats(helper_stats))
+    if scope is not None:
+        parts.append("[PR SCOPE: %d of %d evidence items concern this pull request (its "
+                     "files, branch, repository, or checkout) and are marked IN PR: %s. "
+                     "The other items are other work in the session.]"
+                     % (len(scope), len(parsed["items"]),
+                        id_ranges(sorted(scope, key=lambda i: int(i[1:])))))
     parts += [rendered[it["id"]] for it in kept] or ["(no Bash or agent calls recorded)"]
     parts.append(edits_text)
     if arts_text:
@@ -2527,6 +2658,10 @@ def evaluate(args):
 
     not_opened = (as_of_info or {}).get("as_of_status") == "not_opened"
     facts = compute_facts(parsed, None if not_opened else args.pr, pr, pr_err)
+    facts["_pr_scope"] = scope
+    facts["pr_scope"] = None if scope is None else {
+        "items": id_ranges(sorted(scope, key=lambda i: int(i[1:]))),
+        "count": len(scope), "checkouts": roots}
     if as_of_info is not None:
         facts.update(as_of_info)
     if not_opened:
@@ -2549,8 +2684,11 @@ def evaluate(args):
         events += intent_events(path, ref + "/", helper=True)
     events.sort(key=lambda e: e["epoch"] if e["epoch"] is not None else float("inf"))
     cut = to_epoch(args.as_of) if args.as_of else None
-    intent, intent_source = find_intent(parsed, pr if args.pr else None, [
-        e for e in events if cut is None or (e["epoch"] is not None and e["epoch"] <= cut)])
+    intent, intent_source = find_intent(
+        parsed, pr if args.pr else None,
+        [e for e in events if cut is None or (e["epoch"] is not None and e["epoch"] <= cut)],
+        [str(f.get("path") or "") for f in ((pr or {}).get("files") or []) if args.pr
+         and isinstance(f, dict)])
     facts["intent_stated"] = intent is not None
     facts["intent_source"] = intent_source
     facts.update(check_intent(parsed, events, intent, intent_source,

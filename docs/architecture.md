@@ -554,13 +554,23 @@ record. So the session writes an Intent block before it changes anything (the
 - `scripts/ready-gate/intent.py` reads the five fields. Field names are
   case-insensitive, missing fields come back empty, and `Confirmed` is `yes`,
   `assumed`, or empty. `pg-ready --intent-template` prints an empty block.
-- `pg-ready` looks in the PR body first. If the block isn't there, it takes the last
-  filled block on the record, by time, in the main transcript and in each helper
-  record it found (up to `--as-of`): in assistant text, in `Write`, `Edit`,
-  `MultiEdit`, or `NotebookEdit` content, or in a Bash command's output. Whichever
-  of those wrote the last block, it wins.
-- A command's output counts only when the command does more than read something
-  back. A command reads back when its text holds `gh pr view`, `gh pr diff`, `gh
+- `pg-ready` looks in the PR body first. If the block isn't there, it takes the
+  session's own statement of intent, up to `--as-of`. Only the main session states
+  its intent: in assistant text, in `Write`, `Edit`, `MultiEdit`, or `NotebookEdit`
+  content, or in a Bash command's output. A block in a helper's record is that
+  helper's output, not the session's intent; it counts only when the main session
+  states or records it too.
+- Of the session's blocks, `pg-ready` takes the last one before the first edit to
+  the work, or, when none comes before it, the first one after it. With no edit to
+  the work, it takes the last one. "Last wins" doesn't hold across the first edit,
+  because a block written after the work started can be rewritten to fit what was
+  done. Before the work, a later block is the session's refined statement.
+- A block doesn't count when it was written to a temp or scratch path (`/tmp/`,
+  `/var/folders/`, or a `scratch` or `scratchpad` folder), or when a command printed
+  it while running tests, while working in such a path, or while reading something
+  back. When no block counts, the session has no intent, and the code-made "No
+  stated intent" gap applies with a PR.
+- A command reads back when its text holds `gh pr view`, `gh pr diff`, `gh
   issue view`, `gh release view`, `gh api`, or `git show`, `log`, `diff`,
   `cat-file`, or `blame` anywhere, even inside a script it runs, or when every
   command in it is a file viewer or filter
@@ -572,6 +582,26 @@ record. So the session writes an Intent block before it changes anything (the
   text or an edit; `tool_output` for a command's output; or null),
   `intent_confirmed` (`yes`, `assumed`, or null, as code verified it), and `intent`
   (the five fields, with `confirmed` as verified).
+- With a PR, code marks the evidence items that concern it: those whose command or
+  output names `pull/<n>`, `owner/repo`, the head branch (8 characters or longer), a
+  changed file's repository path, or a local checkout of the PR, and those that ran
+  in a checkout. A checkout is the folder that an edit to a changed file sits under;
+  only changed files with a folder in their path name one (when the PR has any), so
+  a root-level `README.md` edited in another repository doesn't. With a checkout
+  known, an edit counts as work only inside it.
+  The evidence opens with a `[PR SCOPE: ...]` line, each such item is marked `IN
+  PR`, and the facts carry `pr_scope`. The prompt tells the judge to judge the
+  proof, the user check, the claims, and enforcement on those items, the PR
+  section, and the facts only, and to name other efforts in `other_work`. Code then
+  holds the verdict to it:
+  - Cited proof outside the scope adds a proof gap (`proof_outside_pr`).
+  - A user check whose evidence is all outside the scope reads as `no`
+    (`user_check_outside_pr`).
+  - A supported claim whose cited ids are all outside the scope reads as
+    `unverified` (`claim_outside_pr`). A `check:<name>` citation stays in scope.
+
+  Whether a claim, a gap, or a rule concerns the PR when no evidence id settles it
+  stays the judge's call. When no item concerns the PR, nothing is scoped.
 - Code checks the block's timing; the model isn't asked. It reads the main
   transcript and each helper record it found, in time order, up to `--as-of` when
   given:
