@@ -396,8 +396,8 @@ order:
    unknown, never a conflict). The judge's `mechanical.ok: false` adds to this
    blocker only when the code facts already show one of these; otherwise code
    ignores it and records `mechanical_overruled`.
-6. `hole_needs_person`: a gap with `defeats_claim: true` and `decision: declined`.
-   Only a person can clear it.
+6. `hole_needs_person`: a gap with `defeats_claim: true` and `decision: declined`
+   that isn't on record (see below). Only a person can clear it.
 
 **A known hole in the fix.** For each gap with `defeats_claim: true`, the judge also
 reports `decision`, `decision_reason` (one line), and `decision_evidence` (an
@@ -414,7 +414,16 @@ evidence id or a PR note):
 Code routes each one:
 
 - `none` blocks as `defeating_gap`.
-- `declined` adds `hole_needs_person`, and code writes the `question` from the gap:
+- `declined` on record merges like any written-down gap, with no blocker from the
+  hole itself; code records `hole_on_record`. On record means all of these hold:
+  - The gap is written in the PR text (`documented: true`).
+  - Its revisit text names a ticket (`#12`, `ABC-123`, or an issues link) that the
+    PR text also names, or a revisit trigger (a date, or when, after, once, before,
+    until, if, by, or on).
+  - No contradicted claim shares two or more words of four or more letters with
+    the gap.
+- `declined` off record adds `hole_needs_person` and records `hole_off_record` with
+  the reason, and code writes the `question` from the gap:
   its id and text, why the session left it, and the two choices (accept it and
   track it, or fix it in this PR). The status is `needs_you` only when no blocker the
   agent can clear is left (no `defeating_gap`, no text fix, no failing check). Until

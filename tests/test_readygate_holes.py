@@ -33,7 +33,7 @@ def _go(tmp_path, reply, extra=(), gh=None):
 
 
 DECLINED = hole("a retry can still write the row twice", "declined",
-                "the retry rework is tracked in a follow-up ticket", "E1")
+                "the retry rework is tracked in a follow-up ticket", "E1", revisit_when="later")
 
 
 def test_a_declined_hole_with_nothing_else_asks_the_person(tmp_path):
@@ -175,3 +175,47 @@ def test_the_prompt_defines_each_decision():
             "A gap a person accepted is documented only when the Gaps section lists it with "
             "who accepted it and a revisit trigger or ticket."):
         assert line in rc.READY_PROMPT, line
+
+
+
+def test_a_declined_hole_on_record_merges_as_a_written_gap(tmp_path):
+    on_record = hole("a retry can still write the row twice", "declined",
+                     "tracked for the next release", "E1",
+                     revisit_when="when the retry rework ships")
+    r, res = _go(tmp_path, verdict(evidence=["E1"], gaps=[on_record]))
+    assert r.returncode == 0, r.stdout
+    assert res["status"] == "ready" and res["blockers"] == []
+    assert "hole_on_record" in [o["rule"] for o in res["overrides"]]
+
+
+def test_a_declined_hole_off_record_still_asks_the_person(tmp_path):
+    cases = [
+        (dict(documented=False, revisit_when="when the rework ships"), [],
+         "it isn't written in the pull request text"),
+        (dict(revisit_when="later"), [], "it has no ticket or revisit trigger"),
+        (dict(revisit_when="tracked in ABC-77"), [],
+         "its ticket ABC-77 isn't in the pull request text"),
+        (dict(revisit_when="when the rework ships"),
+         [claim("a retry never writes the row twice", state="contradicted")],
+         "the claim \"a retry never writes the row twice\" still contradicts it"),
+    ]
+    for over, claims, why in cases:
+        g = hole("a retry can still write the row twice", "declined", "deferred", "E1", **over)
+        _, res = _go(tmp_path, verdict(evidence=["E1"], status="not_yet", gaps=[g],
+                                       claims=claims))
+        assert "hole_needs_person" in res["blockers"], why
+        detail = next(o["detail"] for o in res["overrides"] if o["rule"] == "hole_off_record")
+        assert detail.endswith("needs a person: " + why), detail
+
+
+def test_a_ticket_the_pr_text_names_puts_the_hole_on_record(tmp_path):
+    g = hole("a retry can still write the row twice", "declined", "deferred", "E1",
+             revisit_when="tracked in ABC-77")
+    tr = make_transcript(tmp_path / "t.jsonl", [
+        ("user", "Add export.", 0), ("edit", "/repo/src/export.py", 1),
+        ("bash", "./export.sh --real", True, "wrote out.csv", 2),
+        ("text", "Known hole: retries, tracked in ABC-77.", 3)])
+    out = tmp_path / "r.json"
+    run_ready(["--transcript", tr, "--out", out, "--judge-cmd",
+               judge_cmd(tmp_path, verdict(evidence=["E1"], gaps=[g]))], tmp_path / "data")
+    assert json.loads(out.read_text())["blockers"] == []

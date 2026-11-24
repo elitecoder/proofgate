@@ -64,6 +64,10 @@ All notable changes to proofgate are documented here. Format follows
 - The judge counts a successful check on the head commit as support for a claim
   that a suite, lint, or build passes, when the check names that suite. The facts
   name that commit in `checks.head`.
+- A declined hole that is written in the PR with a ticket or revisit trigger, and
+  that no PR claim contradicts, merges as a written gap without the person.
+  `hole_needs_person` is raised only for a hole that isn't on record or that a claim
+  still contradicts.
 - `pg-ready` takes the intent only from the session's own statement: the main
   session's text, edits, or command output, not a helper's record, a test run, or a
   temp or scratch path. Of those, the last block before the first edit to the work

@@ -2317,6 +2317,31 @@ def blocker_steps(gaps, claims, problems, gaps_block):
     return steps
 
 
+_TICKET_RE = re.compile(r"#\d+|\b[A-Z][A-Z0-9]+-\d+\b|https?://\S+/(?:issues|browse|tickets?)/\S+")
+_TRIGGER_RE = re.compile(r"\b(when|after|once|before|until|if|by|on)\b|\b\d{4}-\d{2}-\d{2}\b",
+                         re.I)
+
+
+def hole_off_record(g, claims, doc_text):
+    """Why a declined hole still needs a person, or "" when it's on record: written
+    in the pull request text, with a ticket that the text names (#12, ABC-123, or an
+    issues link) or a revisit trigger (a date, or when, after, once, before, until,
+    if, by, on), and no contradicted claim that shares two or more words with it."""
+    if g["documented"] is not True:
+        return "it isn't written in the pull request text"
+    revisit = g.get("revisit_when") or ""
+    tickets = [m.group(0) for m in _TICKET_RE.finditer(revisit)]
+    if tickets and not any(t in (doc_text or "") for t in tickets):
+        return "its ticket %s isn't in the pull request text" % ", ".join(tickets)
+    if not tickets and not _TRIGGER_RE.search(revisit):
+        return "it has no ticket or revisit trigger"
+    claim = next((c for c in claims if c["state"] == "contradicted"
+                  and len(_words(c["claim"]) & _words(g["text"])) >= 2), None)
+    if claim is not None:
+        return "the claim \"%s\" still contradicts it" % claim["claim"]
+    return ""
+
+
 def hole_question(holes):
     """The question for the person about holes the session chose to leave."""
     parts = []
@@ -2347,8 +2372,19 @@ def decide(verdict, facts, items_by_id, shown_ids, scope, doc_text):
     steps = blocker_steps(gaps, verdict["claims"], problems, block)
     blockers = [n for names, _ in steps for n in names]
     text_only = bool(blockers) and set(blockers) <= TEXT_BLOCKERS
-    holes = [g for g in gaps if g["defeats_claim"] is True
-             and g.get("decision") == "declined"]
+    holes = []
+    for g in gaps:
+        if g["defeats_claim"] is True and g.get("decision") == "declined":
+            why = hole_off_record(g, verdict["claims"], doc_text)
+            if why:
+                holes.append(g)
+                overrides.append({"rule": "hole_off_record",
+                                  "detail": "%s needs a person: %s" % (g["id"], why)})
+            else:
+                overrides.append({"rule": "hole_on_record",
+                                  "detail": "%s is declined and on record with a ticket "
+                                            "or revisit trigger; it merges as a written "
+                                            "gap" % g["id"]})
     question = hole_question(holes) if holes else verdict["question"]
     step_by_code = False
     model = verdict["status"]
