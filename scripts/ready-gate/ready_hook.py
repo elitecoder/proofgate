@@ -2,18 +2,27 @@
 
 stop_gate.py calls step() after its claims check when config.json sets
 ready_gate to watch or on. The step finds the session's pull request, skips
-when nothing changed since its last verdict, runs pg-ready's own code path
-(ready_check.run), and writes one record per session. In on mode it sends the
-session back for work the agent can do. It is advisory: any error lets the
+when nothing that can change the verdict changed (see fingerprint), runs
+pg-ready's own code path (ready_check.run), and writes one record per session.
+
+watch starts the judge in the background and returns at once: the record reads
+running until the background run writes the result. One run per session: a
+stop with a newer state while a run is going queues one more round behind it.
+on judges in the hook, since its answer decides whether the session goes on,
+and sends the session back for work the agent can do, unless the last turn is
+a conversation (see conversational). The step is advisory: any error lets the
 session stop, and the record carries the error.
 """
+import fcntl
 import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ready_check as rc  # noqa: E402
@@ -25,9 +34,15 @@ SESSION_CAP = 6
 WAIT_BOUND_S = 600
 RECENT_PUSH_S = 600
 GH_TIMEOUT_S = 30
+GIT_TIMEOUT_S = 20
+BACKGROUND_TIMEOUT_S = 480
 AGENT_WORK = {"defeating_gap", "closable_gap", "contradicted_claim", "unverified_claim",
               "undocumented_gaps", "mechanical", "judge"}
+STATUS_WORDS = {"ready": "Ready", "not_yet": "Not ready", "needs_you": "Needs you",
+                "error": "Error", "running": "Judging"}
 _PR_URL_RE = re.compile(r"https?://[^\s/]+/[^\s/]+/[^\s/]+/pull/\d+")
+_QUESTION_START = ("what", "why", "how", "is", "are", "can", "could", "does", "do",
+                   "did", "should", "would", "will", "where", "when", "which", "who")
 
 
 def mode(cfg):
@@ -44,7 +59,7 @@ def pointer_path(dd, url):
 
 
 def _gh(args, cwd=None):
-    """(stdout, error) of a gh read command."""
+    """(stdout, error) of a gh read command. A failing command is (None, None)."""
     try:
         p = subprocess.run(["gh"] + args, capture_output=True, text=True,
                            timeout=GH_TIMEOUT_S, cwd=cwd or None)
@@ -57,30 +72,41 @@ def _gh(args, cwd=None):
     return p.stdout, None
 
 
+def _git(args, cwd):
+    try:
+        p = subprocess.run(["git", "-C", cwd] + args, capture_output=True, text=True,
+                           timeout=GIT_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
 def find_pr(transcript, cwd, parsed):
-    """(url, error). The open PR of the checkout's current branch; else the one
-    PR that `gh pr create` printed in the session. Two or more opened PRs with
-    no branch PR is ambiguous: no PR."""
+    """(url, from_branch, error). The open PR of the checkout's current branch;
+    else the one PR that `gh pr create` printed in the session. Two or more
+    opened PRs with no branch PR is ambiguous: no PR."""
     out, err = _gh(["pr", "view", "--json", "url,state"], cwd)
     if err:
-        return None, err
+        return None, False, err
     if out:
         try:
             pr = json.loads(out)
         except ValueError:
             pr = {}
         if pr.get("state") in (None, "OPEN") and pr.get("url"):
-            return pr["url"], None
+            return pr["url"], True, None
     opened = []
     for it in parsed["items"]:
         if it["kind"] == "bash" and "gh pr create" in it["command"]:
             opened += [u for u in _PR_URL_RE.findall(it["output"]) if u not in opened]
-    return (opened[0] if len(opened) == 1 else None), None
+    return (opened[0] if len(opened) == 1 else None), False, None
 
 
 def pr_state(url):
-    """(state dict, error): head, body hash, last commit time, review count."""
-    out, err = _gh(["pr", "view", url, "--json", "headRefOid,body,commits,reviews,number"])
+    """(state, error): what of the PR can change the verdict."""
+    out, err = _gh(["pr", "view", url, "--json",
+                    "headRefOid,title,body,commits,reviews,comments,statusCheckRollup,"
+                    "files,number"])
     if err or out is None:
         return None, err or "gh pr view %s failed" % url
     try:
@@ -88,16 +114,93 @@ def pr_state(url):
     except ValueError:
         return None, "gh pr view returned output that is not JSON"
     commits = [c for c in pr.get("commits") or [] if isinstance(c, dict)]
+    checks, _ = rc.check_facts(pr.get("statusCheckRollup"))
     return {"head": pr.get("headRefOid"), "number": pr.get("number"),
-            "body_sha": hashlib.sha256(str(pr.get("body") or "").encode()).hexdigest(),
-            "last_commit": commits[-1].get("committedDate") if commits else None,
-            "reviews": len(pr.get("reviews") or [])}, None
+            "title": str(pr.get("title") or ""),
+            "text_sha": hashlib.sha256(("%s\n%s" % (pr.get("title"), pr.get("body")))
+                                       .encode()).hexdigest(),
+            "checks": sorted("%s=%s" % (c["name"], c["state"]) for c in checks["latest"]),
+            "reviews": sorted("%s|%s|%s" % (rc._login(r), r.get("state"), r.get("submittedAt"))
+                              for r in pr.get("reviews") or [] if isinstance(r, dict)),
+            "comments": len(pr.get("comments") or []),
+            "files": [str(f.get("path")) for f in pr.get("files") or []
+                      if isinstance(f, dict) and f.get("path")],
+            "last_commit": commits[-1].get("committedDate") if commits else None}, None
 
 
-def fingerprint(parsed, state):
-    key = "%d|%d|%s|%s" % (len(parsed["items"]), len(parsed["edits"]), state["head"],
-                           state["body_sha"])
+def checkouts(parsed, state, cwd, from_branch):
+    roots = set(rc.pr_checkouts([e["path"] for e in parsed["edits"]], state["files"]))
+    if from_branch:
+        top = _git(["rev-parse", "--show-toplevel"], cwd)
+        if top and top.strip():
+            roots.add(top.strip())
+    return sorted(roots)
+
+
+def fingerprint(parsed, state, roots):
+    """What can change the verdict: the PR's head, text, checks, reviews, and
+    comments; the session's edits to the PR's files; the uncommitted work in the
+    PR's checkouts; and the run-like commands that concern a checkout. A turn that
+    only reads, searches, or answers changes none of these."""
+    edits = [e for e in parsed["edits"] if rc.is_work_path(e["path"], state["files"], roots)]
+    runs = [it["id"] for it in parsed["items"] if it["kind"] == "bash"
+            and rc.is_run_like(it["command"])
+            and (any(r in it["command"] for r in roots)
+                 or any((it.get("cwd") or "").startswith(r) for r in roots))]
+    dirty = [(_git(["diff", "HEAD"], r) or "") + (_git(
+        ["ls-files", "--others", "--exclude-standard"], r) or "") for r in roots]
+    key = json.dumps({"head": state["head"], "text": state["text_sha"],
+                      "checks": state["checks"], "reviews": state["reviews"],
+                      "comments": state["comments"],
+                      "edits": [(e["path"], e["ts"]) for e in edits], "runs": runs,
+                      "dirty": [hashlib.sha256(d.encode()).hexdigest() for d in dirty]},
+                     sort_keys=True)
     return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+def _strip(text):
+    return (text or "").strip().rstrip(")*_`'\" ").strip()
+
+
+def conversational(transcript, last_message):
+    """True when the last turn is plainly not a claim of being done: the session's
+    last message ends with a question to the person, or the person's last message
+    is a question and the turn since has no edit and no run-like command."""
+    last = last_message if isinstance(last_message, str) else ""
+    asked, after = "", []
+    with open(transcript, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict) or obj.get("isSidechain"):
+                continue
+            content = (obj.get("message") or {}).get("content") if isinstance(
+                obj.get("message"), dict) else None
+            if obj.get("type") == "user":
+                text = rc._user_text(content)
+                if rc._is_real_prompt(obj, text):
+                    asked, after = text, []
+            elif obj.get("type") == "assistant":
+                for b in content if isinstance(content, list) else (
+                        [{"type": "text", "text": content}] if isinstance(content, str) else []):
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "text" and str(b.get("text") or "").strip():
+                        last = last_message if isinstance(last_message, str) else b["text"]
+                    elif b.get("type") == "tool_use":
+                        after.append(b)
+    lines = [l for l in _strip(last).splitlines() if l.strip()]
+    if lines and _strip(lines[-1]).endswith("?"):
+        return True
+    q = _strip(asked)
+    is_question = q.endswith("?") or (q.split()[:1] and q.split()[0].lower().strip(",")
+                                      in _QUESTION_START)
+    worked = any(b.get("name") in rc.EDIT_TOOLS or (
+        b.get("name") == "Bash" and rc.is_run_like(str((b.get("input") or {}).get("command")
+                                                       or ""))) for b in after)
+    return bool(is_question) and not worked
 
 
 def read_record(dd, sid):
@@ -111,22 +214,249 @@ def read_record(dd, sid):
 
 def write_json(path, obj):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = path + ".%d.tmp" % os.getpid()
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(obj, f, indent=2)
         f.write("\n")
     os.replace(tmp, path)
 
 
-def new_record(sid, transcript, url, m, prev):
+class _Lock:
+    """An exclusive lock on one session's record."""
+
+    def __init__(self, dd, sid):
+        self.path = record_path(dd, sid) + ".lock"
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.f = open(self.path, "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def new_record(sid, transcript, url, m, prev, cwd="", title=""):
     return {"schema": SCHEMA_VERSION, "session_id": sid, "transcript": transcript,
-            "pr": url, "time": rc.iso(time.time()), "mode": m, "status": None,
-            "blockers": [], "question": None, "next_step": None, "user_check": None,
-            "gaps": [], "closable_gaps": [], "action": None, "cap": None,
+            "cwd": cwd, "pr": url, "pr_title": title, "time": rc.iso(time.time()),
+            "mode": m, "status": None, "summary": "", "blockers": [], "question": None,
+            "next_step": None, "user_check": None, "gaps": [], "closable_gaps": [],
+            "action": None, "cap": None, "conversation": False,
             "sent_back": prev.get("sent_back", 0),
             "sent_back_gaps": prev.get("sent_back_gaps", []),
-            "waits": prev.get("waits", []), "wait_due": False,
+            "waits": prev.get("waits", []), "wait_due": False, "run": None, "queued": None,
             "fingerprint": prev.get("fingerprint"), "error": None}
+
+
+def summary(rec):
+    """One plain line: the status in words, the gaps to fix and to write down,
+    and the question."""
+    words = STATUS_WORDS.get(rec.get("status"), str(rec.get("status")))
+    if rec.get("error"):
+        return "Error: %s" % rec["error"]
+    if rec.get("status") == "running":
+        return "Judging the pull request in the background"
+    fix = {g["id"] for g in rec.get("closable_gaps") or []}
+    fix |= {g["id"] for g in rec.get("gaps") or [] if g.get("defeats")}
+    write = [g for g in rec.get("gaps") or [] if g.get("documented") is False
+             and g["id"] not in fix]
+    line = "%s: %d to fix, %d to write down" % (words, len(fix), len(write))
+    if rec.get("question"):
+        line += "; question: %s" % rec["question"]
+    return line
+
+
+def _alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def step(data, dd, cfg, turn_blocks, turn_cap):
+    """Returns {"block": reason} to send the session back, {"message": text} for
+    the person, or {}."""
+    m = mode(cfg)
+    sid = str(data.get("session_id") or "")
+    transcript = str(data.get("transcript_path") or "")
+    cwd = str(data.get("cwd") or "")
+    try:
+        parsed = rc.parse_transcript(transcript)
+        url, from_branch, err = find_pr(transcript, cwd, parsed)
+        if err:
+            _write_error(dd, sid, transcript, None, m, cwd, err)
+            return {}
+        if not url:
+            return {}
+        state, err = pr_state(url)
+        if err:
+            _write_error(dd, sid, transcript, url, m, cwd, err)
+            return {}
+        fp = fingerprint(parsed, state, checkouts(parsed, state, cwd, from_branch))
+        job = {"session_id": sid, "transcript": transcript, "cwd": cwd, "pr": url,
+               "from_branch": from_branch, "mode": m,
+               "last_message": data.get("last_assistant_message")}
+        with _Lock(dd, sid):
+            prev = read_record(dd, sid)
+            prev = prev if prev.get("pr") == url else {}
+            if prev.get("status") == "running" and _alive((prev.get("run") or {}).get("pid")):
+                if prev.get("fingerprint") != fp and prev.get("queued") != fp:
+                    prev["queued"] = fp
+                    write_json(record_path(dd, sid), prev)
+                return {}
+            if prev.get("fingerprint") == fp and not prev.get("error") \
+                    and prev.get("status") != "running":
+                if prev.get("action") == "wait_sent":
+                    prev["action"] = "waiting"
+                    write_json(record_path(dd, sid), prev)
+                return {}
+            rec = new_record(sid, transcript, url, m, prev, cwd, state["title"])
+            rec["fingerprint"] = fp
+            if m == "watch":
+                return _start_background(dd, rec, job)
+        rec, out = judge(rec, job, state, turn_blocks, turn_cap)
+        with _Lock(dd, sid):
+            _write(dd, rec)
+        return out
+    except Exception as e:  # advisory: never block on our own failure
+        _write_error(dd, sid, transcript, None, m, cwd, "ready step failed: %s" % e)
+        return {}
+
+
+def _write_error(dd, sid, transcript, url, m, cwd, err):
+    try:
+        with _Lock(dd, sid):
+            rec = new_record(sid, transcript, url, m, read_record(dd, sid), cwd)
+            rec.update(status="error", error=err, action="stopped")
+            rec["summary"] = summary(rec)
+            write_json(record_path(dd, sid), rec)
+    except OSError:
+        pass
+
+
+def _start_background(dd, rec, job):
+    """Write the running record and start the judge detached from the session:
+    its own process group, and no stdin, stdout, or stderr of the hook's."""
+    token = uuid.uuid4().hex
+    job_path = record_path(dd, rec["session_id"]) + ".job"
+    write_json(job_path, dict(job, token=token))
+    p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--background", job_path],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True,
+                         cwd=dd, env=dict(os.environ, CLAUDE_PLUGIN_DATA=dd))
+    rec.update(status="running", run={"pid": p.pid, "token": token,
+                                      "started": rec["time"]})
+    rec["summary"] = summary(rec)
+    write_json(record_path(dd, rec["session_id"]), rec)
+    return {}
+
+
+def background(job_path):
+    """The detached run: judge, then judge once more for each queued stop, and
+    write the result only while this run is still the session's run."""
+    with open(job_path, encoding="utf-8") as f:
+        job = json.load(f)
+    dd, sid = pg.data_dir(), job["session_id"]
+
+    def timed_out(*_):
+        raise TimeoutError("the background judge took more than %d seconds"
+                           % BACKGROUND_TIMEOUT_S)
+    signal.signal(signal.SIGALRM, timed_out)
+    signal.alarm(BACKGROUND_TIMEOUT_S)
+    try:
+        while True:
+            with _Lock(dd, sid):
+                rec = read_record(dd, sid)
+                if (rec.get("run") or {}).get("token") != job["token"]:
+                    return
+                if rec.get("queued"):
+                    rec["fingerprint"] = rec["queued"]
+                rec["queued"] = None
+                write_json(record_path(dd, sid), rec)
+            state, err = pr_state(job["pr"])
+            if err:
+                raise RuntimeError(err)
+            done, _ = judge(dict(rec), job, state, 0, 0)
+            with _Lock(dd, sid):
+                cur = read_record(dd, sid)
+                if (cur.get("run") or {}).get("token") != job["token"]:
+                    return
+                if cur.get("queued"):
+                    continue
+                done.update(run=None, queued=None)
+                _write(dd, done)
+                return
+    except BaseException as e:
+        with _Lock(dd, sid):
+            cur = read_record(dd, sid)
+            if (cur.get("run") or {}).get("token") == job["token"]:
+                cur.update(status="error", error="background judge failed: %s" % e,
+                           action="stopped", run=None)
+                cur["summary"] = summary(cur)
+                write_json(record_path(dd, sid), cur)
+
+
+def judge(rec, job, state, turn_blocks, turn_cap):
+    """Run pg-ready and route its result. Returns (record, hook output)."""
+    rec = dict(rec)
+    argv = ["--transcript", job["transcript"], "--pr", job["pr"]]
+    if rec["sent_back_gaps"]:
+        prev_file = record_path(pg.data_dir(), rec["session_id"])
+        argv += ["--previous", prev_file]
+    result = rc.run(rc.parse_args(argv))
+    rec.update(time=rc.iso(time.time()), status=result["status"], blockers=result.get("blockers") or [],
+               question=result.get("question"), user_check=result.get("user_check"),
+               closable_gaps=result.get("closable_gaps") or [],
+               gaps=[{"id": g.get("id"), "kind": g.get("kind"), "text": g.get("text"),
+                      "documented": g.get("documented"),
+                      "defeats": g.get("defeats_claim") is True
+                      and g.get("decision", "none") == "none",
+                      "closable": g.get("closable", "not_now")}
+                     for g in result.get("gaps") or []],
+               error=result.get("error"), pr_title=state["title"])
+    if result["status"] != "error":
+        rec["next_step"] = rc.signal_text(result)
+    out = {}
+    agent = set(rec["blockers"]) & AGENT_WORK
+    m = job["mode"]
+    if result["status"] == "not_yet" and agent:
+        rec["conversation"] = conversational(job["transcript"], job.get("last_message"))
+        if rec["conversation"] and m == "on":
+            rec["action"] = "not_sent_conversation"
+        else:
+            out = _send_back(rec, m, rec["next_step"], turn_blocks, turn_cap)
+            if out.get("block"):
+                rec["sent_back_gaps"] = rec["sent_back_gaps"] + [
+                    g for g in rec["closable_gaps"]
+                    if not any(rc._same_gap(g, s) for s in rec["sent_back_gaps"])]
+    elif result["status"] == "needs_you" or (result["status"] == "not_yet" and not agent):
+        rec["action"] = "stopped"
+        if rec["question"]:
+            out = {"message": "pg-ready needs you: %s" % rec["question"]}
+    elif wait_due(result, state, time.time()):
+        rec["wait_due"] = True
+        if state["head"] in rec["waits"]:
+            rec["action"] = "waiting"
+        else:
+            out = _send_back(rec, m, wait_text(job["pr"]), turn_blocks, turn_cap)
+            if out.get("block"):
+                rec["waits"] = rec["waits"] + [state["head"]]
+                rec["action"] = "wait_sent"
+    else:
+        rec["action"] = "stopped"
+    rec["summary"] = summary(rec)
+    return rec, out
+
+
+def _write(dd, rec):
+    write_json(record_path(dd, rec["session_id"]), rec)
+    write_json(pointer_path(dd, rec["pr"]), {"schema": SCHEMA_VERSION, "pr": rec["pr"],
+                                             "session_id": rec["session_id"],
+                                             "record": record_path(dd, rec["session_id"]),
+                                             "time": rec["time"]})
 
 
 def wait_due(result, state, now):
@@ -147,93 +477,6 @@ def wait_text(url):
             % (url, url, WAIT_BOUND_S))
 
 
-def step(data, dd, cfg, turn_blocks, turn_cap):
-    """Returns {"block": reason} to send the session back, {"message": text} for
-    the person, or {}."""
-    m = mode(cfg)
-    sid = str(data.get("session_id") or "")
-    transcript = str(data.get("transcript_path") or "")
-    rec = None
-    try:
-        parsed = rc.parse_transcript(transcript)
-        url, err = find_pr(transcript, str(data.get("cwd") or ""), parsed)
-        if err:
-            rec = new_record(sid, transcript, None, m, read_record(dd, sid))
-            rec.update(error=err, action="stopped")
-            write_json(record_path(dd, sid), rec)
-            return {}
-        if not url:
-            return {}
-        prev = read_record(dd, sid)
-        rec = new_record(sid, transcript, url, m, prev if prev.get("pr") == url else {})
-        state, err = pr_state(url)
-        if err:
-            rec.update(error=err, action="stopped")
-            write_json(record_path(dd, sid), rec)
-            return {}
-        fp = fingerprint(parsed, state)
-        if prev.get("pr") == url and prev.get("fingerprint") == fp and not prev.get("error"):
-            return {}
-        rec["fingerprint"] = fp
-        return _judge_and_route(rec, dd, url, transcript, state, m, turn_blocks, turn_cap)
-    except Exception as e:  # advisory: never block on our own failure
-        rec = rec or new_record(sid, transcript, None, m, {})
-        rec.update(error="ready step failed: %s" % e, action="stopped")
-        try:
-            write_json(record_path(dd, sid), rec)
-        except OSError:
-            pass
-        return {}
-
-
-def _judge_and_route(rec, dd, url, transcript, state, m, turn_blocks, turn_cap):
-    argv = ["--transcript", transcript, "--pr", url]
-    if rec["sent_back_gaps"]:
-        prev_file = record_path(dd, rec["session_id"])
-        argv += ["--previous", prev_file]
-    result = rc.run(rc.parse_args(argv))
-    rec.update(status=result["status"], blockers=result.get("blockers") or [],
-               question=result.get("question"), user_check=result.get("user_check"),
-               closable_gaps=result.get("closable_gaps") or [],
-               gaps=[{"id": g.get("id"), "kind": g.get("kind"), "text": g.get("text"),
-                      "documented": g.get("documented"),
-                      "closable": g.get("closable", "not_now")}
-                     for g in result.get("gaps") or []],
-               error=result.get("error"))
-    if result["status"] != "error":
-        rec["next_step"] = rc.signal_text(result)
-    out = {}
-    now = time.time()
-    agent = set(rec["blockers"]) & AGENT_WORK
-    if result["status"] == "not_yet" and agent:
-        out = _send_back(rec, m, rec["next_step"], turn_blocks, turn_cap)
-        if out.get("block"):
-            rec["sent_back_gaps"] = rec["sent_back_gaps"] + [
-                g for g in rec["closable_gaps"]
-                if not any(rc._same_gap(g, s) for s in rec["sent_back_gaps"])]
-    elif result["status"] == "needs_you" or (result["status"] == "not_yet" and not agent):
-        rec["action"] = "stopped"
-        if rec["question"]:
-            out = {"message": "pg-ready needs you: %s" % rec["question"]}
-    elif wait_due(result, state, now):
-        rec["wait_due"] = True
-        if state["head"] in rec["waits"]:
-            rec["action"] = "waiting"
-        else:
-            out = _send_back(rec, m, wait_text(url), turn_blocks, turn_cap)
-            if out.get("block"):
-                rec["waits"] = rec["waits"] + [state["head"]]
-                rec["action"] = "wait_sent"
-    else:
-        rec["action"] = "stopped"
-    write_json(record_path(dd, rec["session_id"]), rec)
-    write_json(pointer_path(dd, url), {"schema": SCHEMA_VERSION, "pr": url,
-                                       "session_id": rec["session_id"],
-                                       "record": record_path(dd, rec["session_id"]),
-                                       "time": rec["time"]})
-    return out
-
-
 def _send_back(rec, m, reason, turn_blocks, turn_cap):
     if m == "watch":
         rec["action"] = "would_send_back"
@@ -247,3 +490,34 @@ def _send_back(rec, m, reason, turn_blocks, turn_cap):
     rec["sent_back"] += 1
     rec["action"] = "sent_back"
     return {"block": reason}
+
+
+def records(dd):
+    """Every session's record, newest first. A running record whose process is
+    gone reads as ended without a result."""
+    out = []
+    d = os.path.join(dd, "ready", "sessions")
+    for name in os.listdir(d) if os.path.isdir(d) else []:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(d, name), encoding="utf-8") as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if rec.get("status") == "running" and not _alive((rec.get("run") or {}).get("pid")):
+            rec = dict(rec, status="error",
+                       error="the background judge ended without a result")
+            rec["summary"] = summary(rec)
+        out.append(rec)
+    return sorted(out, key=lambda r: r.get("time") or "", reverse=True)
+
+
+def status_line(rec):
+    return "%s  %-9s  %s  %s  %s" % (rec.get("time"), STATUS_WORDS.get(
+        rec.get("status"), rec.get("status")), rec.get("pr"), rec.get("session_id"),
+        rec.get("summary") or "")
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--background"]:
+    background(sys.argv[2])

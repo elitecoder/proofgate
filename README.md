@@ -188,11 +188,12 @@ the file. `turn-context` and `agent-file-lint` have no switch.
 To have the `Stop` hook judge the session's pull request, set `"ready_gate"`:
 
 - `"off"` (the default): nothing changes.
-- `"watch"`: at each stop, write a verdict record under `ready/` in the data
-  directory, and let the session stop.
+- `"watch"`: judge in the background when something that can change the verdict
+  changed, write a record under `ready/` in the data directory, and let the session
+  stop at once. `pg-ready --status` lists the records.
 - `"on"`: also send the session back when the work isn't done and the rest is its to
   do, such as a real run, a fix, or a text change. A session is sent back at most 6
-  times, and any error lets it stop.
+  times, a turn that's a conversation isn't sent back, and any error lets it stop.
 [configuration.md](docs/configuration.md) covers every key, the shipped rules, and
 override tokens. To write a rule, see the
 [rules.tsv schema](docs/architecture.md#rulestsv-schema).

@@ -90,10 +90,16 @@ Other behavior to know:
 `ready_gate`:
 
 - `off` (the default): the hook doesn't run it, and behaves as it always has.
-- `watch`: at each stop, the hook judges the session's pull request and writes a
-  record under `ready/` in the data directory. It never keeps the session going.
-- `on`: as `watch`, and when the work isn't done and the rest is the agent's to do,
-  it sends the session back with the next step, at most 6 times a session.
+- `watch`: at each stop where something that can change the verdict changed, the
+  hook starts the judge in the background and returns at once. The judge writes a
+  record under `ready/` in the data directory when it's done. It never keeps the
+  session going.
+- `on`: the hook judges before the session stops, and when the work isn't done and
+  the rest is the agent's to do, it sends the session back with the next step, at
+  most 6 times a session. It doesn't send back a turn that's a conversation, such
+  as a question and its answer.
+
+Run `pg-ready --status` to see the latest record for each session.
 
 See [the ready step](architecture.md#the-ready-step-in-the-stop-hook) for how it
 finds the PR, the caps, and the record's schema. `ready_judge_cmd` is the

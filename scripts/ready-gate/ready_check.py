@@ -2631,6 +2631,9 @@ def parse_args(argv):
     ap.add_argument("--transcript")
     ap.add_argument("--intent-template", action="store_true",
                     help="print an empty Intent block and exit")
+    ap.add_argument("--status", action="store_true",
+                    help="print the Stop hook's latest record for each session, newest "
+                         "first; runs no judge")
     ap.add_argument("--pr")
     ap.add_argument("--repo-dir")
     ap.add_argument("--artifacts", nargs="+", action="extend", default=[])
@@ -2648,7 +2651,7 @@ def parse_args(argv):
     ap.add_argument("--helpers-dir",
                     help="folder of helper records (default: <transcript>/subagents)")
     args = ap.parse_args(argv)
-    if args.intent_template:
+    if args.intent_template or args.status:
         return args
     if not args.transcript:
         ap.error("the following arguments are required: --transcript")
@@ -2851,6 +2854,15 @@ def main(argv=None):
     args = parse_args(argv)
     if args.intent_template:
         print(intentlib.TEMPLATE)
+        return 0
+    if args.status:
+        import ready_hook
+        recs = ready_hook.records(pg.data_dir())
+        if args.json:
+            print(json.dumps(recs, indent=2))
+        else:
+            print("\n".join(ready_hook.status_line(r) for r in recs)
+                  or "No ready records yet.")
         return 0
     result = run(args)
     if args.out:

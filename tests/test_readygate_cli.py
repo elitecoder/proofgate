@@ -606,10 +606,25 @@ def test_json_flag_prints_the_result(tmp_path):
     assert json.loads(r.stdout)["next_step"] == STEP
 
 
-def test_pg_ready_is_executable_and_not_wired_to_a_hook():
+def test_the_ready_step_is_reached_only_through_ready_gate(tmp_path):
     assert os.access(ROOT / "bin" / "pg-ready", os.X_OK)
-    hooks = (ROOT / "hooks" / "hooks.json").read_text()
-    assert "ready" not in hooks.lower()
+    hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
+    commands = [h["command"] for group in hooks.values() for m in group for h in m["hooks"]]
+    assert not [c for c in commands if "ready" in c.lower()], "a hook runs the ready step"
+    assert [h["command"] for m in hooks["Stop"] for h in m["hooks"]] == [
+        '"${CLAUDE_PLUGIN_ROOT}"/scripts/verify-gate/stop-gate.sh']
+    gate = (ROOT / "scripts" / "verify-gate" / "stop_gate.py").read_text()
+    assert gate.count("ready_step(") == 2 and 'cfg.get("ready_gate") in ("watch", "on")' in gate
+    from test_readygate_hook import _data, _gh, _stop, NOT_YET, PRJ
+    for mode, reached in ((None, False), ("off", False), ("watch", True)):
+        log = tmp_path / "gh-args.txt"
+        if log.exists():
+            log.write_text("")
+        dd = _data(tmp_path, mode, NOT_YET)
+        r, out = _stop(tmp_path, dd, _gh(tmp_path, PRJ))
+        assert out is None and r.returncode == 0
+        assert bool(log.exists() and log.read_text().strip()) is reached, mode
+        assert (dd / "ready").exists() is reached, mode
 
 
 # --- round 4: rules, analysis kind, non-production paths ---------------------

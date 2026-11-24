@@ -64,6 +64,13 @@ All notable changes to proofgate are documented here. Format follows
 - The judge counts a successful check on the head commit as support for a claim
   that a suite, lint, or build passes, when the check names that suite. The facts
   name that commit in `checks.head`.
+- The ready step in `watch` runs the judge in the background, so a stop returns at
+  once, with one run per session and a newer stop queued behind it. It judges only
+  when something that can change the verdict changed: the PR's head, text, checks,
+  or reviews, or the session's edits, uncommitted work, or runs in the PR's
+  checkout. In `on`, a turn that's a conversation isn't sent back. The record gains
+  `cwd`, `pr_title`, and a one-line `summary`, and `pg-ready --status` lists the
+  records.
 - **The `Stop` hook can run the ready check.** A new `ready_gate` setting (`off` by
   default, `watch`, or `on`) runs `pg-ready` on the session's pull request at each
   stop, skips when nothing changed, and writes a versioned record per session under

@@ -688,18 +688,42 @@ call (240 seconds) and its `gh` reads.
    view` in the hook's `cwd`). Otherwise, the one PR whose URL `gh pr create` printed
    in the session. With no PR, or two or more opened PRs and no branch PR, the step
    does nothing.
-2. **Skip when nothing changed.** The record keeps a fingerprint of the transcript's
-   tool calls and edits, the PR's head commit, and its body. When they match the last
-   verdict's, the step returns at once.
+2. **Judge only when something relevant changed.** The record keeps a fingerprint
+   of what can change the verdict: the PR's head commit, its title and body, the
+   state of each check, its reviews (author, state, and time) and comment count, the
+   session's edits to the PR's files, the uncommitted work in the PR's checkouts
+   (`git diff HEAD` and untracked files), and the run-like commands that concern a
+   checkout (they name it, or ran in it). A checkout is the folder an edit to a
+   changed file sits under, plus the hook's `cwd` when the PR is its branch's. A turn
+   that only reads, searches, or answers changes none of these, so the step returns
+   at once. A new run in the checkout counts even with no edit, because a proof run
+   can change the proof level and the user check. The fingerprint knowingly misses a
+   run outside the checkout, a helper's edits when no checkout is known and nothing
+   is committed, a new claim in a message with no edit, and inline review comments.
 3. **Judge**, with `ready_judge_cmd`, passing the record as `--previous` once the
    session has been sent back for a gap it could close.
+   - In `watch`, the judge runs in the background, and the hook returns at once. The
+     background run has its own process group and no stdin, stdout, or stderr of the
+     hook's, so nothing holds the session's terminal. The record reads `running`,
+     with the run's `pid`, until the run writes the result. One run per session: a
+     stop with a newer state while a run is going sets `queued`, and the run judges
+     once more when it finishes. A run is never killed, so its judge is never
+     orphaned. A run that fails, or takes more than 480 seconds, writes its error to
+     the record. A `running` record whose process is gone reads as "the background
+     judge ended without a result", and the next stop judges again.
+   - In `on`, the judge runs in the hook, since its answer decides whether the
+     session goes on.
 4. **Route.**
    - `ready` lets the session stop; the usual receipt is written.
    - `needs_you`, or `not_yet` with only a person's call left, lets it stop and shows
      the question in a `systemMessage`.
    - `not_yet` with work the agent can do (a defeating gap nobody decided, a gap it
      can close now, a text fix, a failing check, or the judge's own step) sends it
-     back with the next step, in `on` mode.
+     back with the next step, in `on` mode, unless the last turn is a conversation:
+     the session's last message ends with a question, or the person's last message
+     is a question (it ends with `?` or starts with a question word) and the turn
+     since has no edit and no run-like command. Then the record says
+     `not_sent_conversation`, and the session stops.
    - When the only reason left is that checks are running, or the head was pushed in
      the last 600 seconds and no review has posted, `on` mode sends the session back
      once per head commit to run `gh pr checks <url> --watch --interval 30` under a
@@ -722,16 +746,26 @@ version 1:
 | Field | What it holds |
 |---|---|
 | `schema` | `1` |
-| `session_id`, `transcript`, `pr`, `time`, `mode` | Which session, which PR, when, and `watch` or `on` |
-| `status`, `blockers`, `question`, `next_step` | The verdict; `next_step` is the text the session is sent back with |
+| `session_id`, `transcript`, `cwd`, `pr`, `pr_title`, `time`, `mode` | Which session, where, which PR, when, and `watch` or `on` |
+| `status`, `summary`, `blockers`, `question`, `next_step` | The verdict (`running` while a background run judges); `summary` is one plain line with the status in words, the gaps to fix and to write down, and the question; `next_step` is the text the session is sent back with |
 | `user_check` | What a user expects, what was tested, and whether they match |
 | `gaps` | Each gap's `id`, `kind`, `text`, `documented`, and `closable` |
 | `closable_gaps` | The gaps the session can close now and hasn't been sent back for |
 | `sent_back`, `sent_back_gaps` | How many times the hook sent this session back, and the gaps it was sent back for |
 | `waits`, `wait_due` | The head commits it waited on, and whether a wait was due this time |
-| `action` | `sent_back`, `wait_sent`, `would_send_back`, `waiting`, or `stopped` |
+| `action` | `sent_back`, `wait_sent`, `would_send_back`, `waiting`, `not_sent_conversation`, or `stopped` |
+| `conversation` | Whether the last turn read as a conversation |
+| `run`, `queued` | The background run (`pid`, `token`, `started`) while it runs, and the state queued behind it |
 | `cap` | `session`, `turn`, or null |
 | `fingerprint`, `error` | The state the verdict judged, and any error |
+
+Schema 1 gained `cwd`, `pr_title`, `summary`, `conversation`, `run`, and `queued`
+without a version bump: fields are only ever added, so a reader of version 1 keeps
+working.
+
+`pg-ready --status` prints the latest record for each session, newest first, one line
+each (time, status in words, PR, session, and summary), and `--json` prints them as a
+list. It reads only the records and runs no judge.
 
 ### Tracking gaps with pg-gaps
 

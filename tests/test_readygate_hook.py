@@ -2,6 +2,7 @@
 Stop payload, a stub judge, and a fake gh on PATH. No model runs."""
 import json
 import os
+import time
 
 from test_readygate_helpers import (
     check_run, gap, make_transcript, pr_json, ready_check as rc, ts, verdict)
@@ -71,9 +72,20 @@ def _stop(tmp_path, dd, gh, tr=None, active=False, sid="s1"):
     return r, (json.loads(out) if out else None)
 
 
-def _record(dd, sid="s1"):
+def _record(dd, sid="s1", settle=True):
+    """The session's record; by default, after any background run has finished."""
     p = dd / "ready" / "sessions" / ("%s.json" % sid)
-    return json.loads(p.read_text()) if p.exists() else None
+    deadline = time.time() + 30
+    while True:
+        rec = json.loads(p.read_text()) if p.exists() else None
+        if not settle or rec is None or rec.get("status") != "running" \
+                or time.time() > deadline:
+            return rec
+        time.sleep(0.1)
+
+
+def _edit(minute, path="/repo/src/export.py"):
+    return ("edit", path, minute)
 
 
 NOT_YET = verdict(status="not_yet", evidence=["E1"],
@@ -119,10 +131,14 @@ def test_watch_records_and_never_blocks(tmp_path):
     r, out = _stop(tmp_path, dd, _gh(tmp_path, PRJ))
     assert out is None and r.returncode == 0
     rec = _record(dd)
-    assert set(rec) == {"schema", "session_id", "transcript", "pr", "time", "mode",
-                        "status", "blockers", "question", "next_step", "user_check",
-                        "gaps", "closable_gaps", "action", "cap", "sent_back",
-                        "sent_back_gaps", "waits", "wait_due", "fingerprint", "error"}
+    assert set(rec) == {"schema", "session_id", "transcript", "cwd", "pr", "pr_title",
+                        "time", "mode", "status", "summary", "blockers", "question",
+                        "next_step", "user_check", "gaps", "closable_gaps", "action", "cap",
+                        "conversation", "sent_back", "sent_back_gaps", "waits", "wait_due",
+                        "run", "queued", "fingerprint", "error"}
+    assert rec["cwd"] == str(tmp_path) and rec["pr_title"] == "Add export"
+    assert rec["summary"] == "Not ready: 0 to fix, 1 to write down"
+    assert rec["run"] is None and rec["queued"] is None
     assert (rec["schema"], rec["mode"], rec["pr"], rec["status"]) == (1, "watch", PR, "not_yet")
     assert rec["blockers"] == ["undocumented_gaps"] and rec["action"] == "would_send_back"
     assert rec["sent_back"] == 0 and rec["error"] is None
@@ -140,14 +156,30 @@ def test_on_sends_the_session_back_for_agent_work(tmp_path):
     assert rec["action"] == "sent_back" and rec["sent_back"] == 1
 
 
-def test_an_unchanged_state_is_skipped(tmp_path):
+def test_only_a_change_that_can_move_the_verdict_is_judged(tmp_path):
     dd = _data(tmp_path, "watch", NOT_YET)
     gh = _gh(tmp_path, PRJ)
-    _stop(tmp_path, dd, gh)
-    _stop(tmp_path, dd, gh)
-    assert _calls(tmp_path) == 1
-    _stop(tmp_path, dd, gh, _session(tmp_path, [("bash", "make lint", True, "ok", 3)]))
-    assert _calls(tmp_path) == 2
+
+    def stop(extra=()):
+        _stop(tmp_path, dd, gh, _session(tmp_path, extra))
+        _record(dd)
+        return _calls(tmp_path)
+
+    assert stop() == 1
+    assert stop() == 1, "an identical stop"
+    reads = [("bash", "grep -rn export src", True, "src/export.py", 3),
+             ("bash", "cat /repo/src/export.py", True, "def export(): ...", 4),
+             ("text", "It reads rows.", 5)]
+    assert stop(reads) == 1, "a turn that only reads and answers"
+    other = reads + [("bash", "python3 -m pytest -q", True, "5 passed", 6)]
+    assert stop(other) == 1, "a run outside the PR's checkout"
+    ran = other + [("bash", "cd /repo && ./export.sh --real", True, "ok", 7)]
+    assert stop(ran) == 2, "a run in the PR's checkout"
+    edited = ran + [_edit(8)]
+    assert stop(edited) == 3, "an edit to the PR's files"
+    (tmp_path / "pr.json").write_text(json.dumps(pr_json([check_run("unit", "FAILURE")],
+                                                         state="OPEN")))
+    assert stop(edited) == 4, "a check changed state"
 
 
 def test_ready_lets_the_session_stop_with_a_receipt(tmp_path):
@@ -193,7 +225,7 @@ def test_the_session_cap_ends_the_loop(tmp_path):
     gh = _gh(tmp_path, PRJ)
     extra = []
     for n in range(7):
-        extra.append(("bash", "echo %d" % n, True, "x", 3))
+        extra.append(_edit(10 + n))
         _, out = _stop(tmp_path, dd, gh, _session(tmp_path, extra), sid="s1")
     rec = _record(dd)
     assert out is None and rec["sent_back"] == 6 and rec["cap"] == "session"
@@ -244,6 +276,7 @@ def test_a_closable_gap_is_sent_back_once_then_may_be_written_down(tmp_path):
     _, out = _stop(tmp_path, dd, gh)
     assert out["decision"] == "block" and "run ./export.sh on the real table" in out["reason"]
     assert _record(dd)["sent_back_gaps"][0]["text"] == "the export never ran on a real table"
+    (tmp_path / "pr.json").write_text(json.dumps(dict(PRJ, headRefOid="feed5678")))
     _, out = _stop(tmp_path, dd, gh, _session(tmp_path, [("bash", "./export.sh --real-table", False,
                                                           "no access", 3)]))
     rec = _record(dd)
@@ -264,8 +297,151 @@ def test_the_ready_step_counts_toward_the_turn_cap(tmp_path):
     gh = _gh(tmp_path, PRJ)
     extra, sent = [("text", "Done.", 3)], []
     for n in range(3):
-        extra.append(("bash", "echo %d" % n, True, "x", 4))
+        extra.append(_edit(10 + n))
         _, out = _stop(tmp_path, dd, gh, _session(tmp_path, extra), active=n > 0)
         sent.append(bool(out and out.get("decision") == "block"))
     assert sent == [True, True, False]
     assert _record(dd)["cap"] == "turn"
+
+
+# --- watch runs in the background ---------------------------------------------------
+
+def _slow_judge(tmp_path, reply, seconds):
+    rf = tmp_path / "reply.json"
+    rf.write_text(json.dumps(reply))
+    log = tmp_path / "runs.log"
+    return ("cat > /dev/null; echo x >> '%s'; echo start >> '%s'; sleep %s; "
+            "echo end >> '%s'; cat '%s'" % (tmp_path / "calls.txt", log, seconds, log, rf))
+
+
+def test_watch_returns_at_once_and_the_record_shows_running(tmp_path):
+    dd = _data(tmp_path, "watch", NOT_YET, ready_judge_cmd=_slow_judge(tmp_path, NOT_YET, 3))
+    t0 = time.time()
+    r, out = _stop(tmp_path, dd, _gh(tmp_path, PRJ))
+    took = time.time() - t0
+    assert out is None and r.returncode == 0 and took < 2.5, took
+    running = _record(dd, settle=False)
+    assert running["status"] == "running" and running["run"]["pid"]
+    assert running["summary"] == "Judging the pull request in the background"
+    done = _record(dd)
+    assert done["status"] == "not_yet" and done["run"] is None
+    assert time.time() - t0 >= 3
+
+
+def test_a_newer_stop_queues_one_more_round_behind_the_run(tmp_path):
+    dd = _data(tmp_path, "watch", NOT_YET, ready_judge_cmd=_slow_judge(tmp_path, NOT_YET, 2))
+    gh = _gh(tmp_path, PRJ)
+    _stop(tmp_path, dd, gh)
+    _stop(tmp_path, dd, gh, _session(tmp_path, [_edit(5)]))
+    assert _record(dd, settle=False)["queued"]
+    _stop(tmp_path, dd, gh, _session(tmp_path, [_edit(5), _edit(6)]))
+    rec = _record(dd)
+    assert rec["status"] == "not_yet" and rec["queued"] is None
+    assert (tmp_path / "runs.log").read_text().split() == ["start", "end", "start", "end"]
+
+
+def test_a_run_whose_process_is_gone_reads_as_an_error(tmp_path):
+    dd = _data(tmp_path, "watch", NOT_YET)
+    p = dd / "ready" / "sessions" / "s1.json"
+    p.parent.mkdir(parents=True)
+    p.write_text(json.dumps({"schema": 1, "session_id": "s1", "pr": PR, "status": "running",
+                             "time": ts(0), "run": {"pid": 999999, "token": "t"},
+                             "fingerprint": "f"}))
+    [rec] = json.loads(_status(tmp_path, dd, "--json").stdout)
+    assert rec["status"] == "error" and rec["error"] == "the background judge ended without a result"
+    _stop(tmp_path, dd, _gh(tmp_path, PRJ))
+    assert _record(dd)["status"] == "not_yet" and _calls(tmp_path) == 1
+
+
+def test_a_failure_in_the_background_leaves_the_error(tmp_path):
+    dd = _data(tmp_path, "watch", NOT_YET)
+    gh = _gh(tmp_path, PRJ)
+    marker = tmp_path / "fakebin" / "gh"
+    marker.write_text(marker.read_text().replace(
+        "if [ \"$1 $2\" = 'pr view' ]; then\n",
+        "if [ \"$1 $2\" = 'pr view' ] && [ \"$3\" != '--json' ] && [ -f '%s' ]; then exit 1; fi\n"
+        "if [ \"$1 $2\" = 'pr view' ] && [ \"$3\" != '--json' ]; then touch '%s'; fi\n"
+        "if [ \"$1 $2\" = 'pr view' ]; then\n" % (tmp_path / "seen", tmp_path / "seen")))
+    _stop(tmp_path, dd, gh)
+    rec = _record(dd)
+    assert rec["status"] == "error" and rec["error"].startswith("background judge failed:")
+    assert rec["run"] is None
+
+
+def test_a_background_timeout_leaves_the_error(tmp_path, monkeypatch):
+    import ready_hook
+    dd = _data(tmp_path, "watch", NOT_YET, ready_judge_cmd=_slow_judge(tmp_path, NOT_YET, 5))
+    monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(dd))
+    monkeypatch.setenv("PATH", _gh(tmp_path, PRJ) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setattr(ready_hook, "BACKGROUND_TIMEOUT_S", 1)
+    tr = _session(tmp_path)
+    rec = ready_hook.new_record("s1", str(tr), PR, "watch", {})
+    rec.update(status="running", run={"pid": os.getpid(), "token": "tok"})
+    ready_hook.write_json(ready_hook.record_path(str(dd), "s1"), rec)
+    job = tmp_path / "job.json"
+    job.write_text(json.dumps({"session_id": "s1", "transcript": str(tr), "pr": PR,
+                               "mode": "watch", "token": "tok", "cwd": str(tmp_path)}))
+    ready_hook.background(str(job))
+    rec = _record(dd)
+    assert rec["status"] == "error"
+    assert rec["error"] == "background judge failed: the background judge took more than 1 seconds"
+
+
+# --- on doesn't interrupt a conversation --------------------------------------------
+
+def test_on_does_not_send_back_a_question_and_its_answer(tmp_path):
+    dd = _data(tmp_path, "on", NOT_YET)
+    tr = _session(tmp_path, [("user", "Why does the export skip empty rows?", 3),
+                             ("bash", "grep -n empty src/export.py", True, "12: skip", 4),
+                             ("text", "Because line 12 skips them.", 5)])
+    _, out = _stop(tmp_path, dd, _gh(tmp_path, PRJ), tr)
+    rec = _record(dd)
+    assert out is None and rec["action"] == "not_sent_conversation"
+    assert rec["conversation"] is True and rec["status"] == "not_yet"
+
+
+def test_on_does_not_send_back_while_the_session_asks_the_person(tmp_path):
+    dd = _data(tmp_path, "on", NOT_YET)
+    tr = _session(tmp_path, [("text", "Should the export include hidden columns?", 4)])
+    _, out = _stop(tmp_path, dd, _gh(tmp_path, PRJ), tr)
+    assert out is None and _record(dd)["action"] == "not_sent_conversation"
+
+
+def test_on_sends_back_when_the_turn_did_work_after_a_question(tmp_path):
+    dd = _data(tmp_path, "on", NOT_YET)
+    tr = _session(tmp_path, [("user", "Can you also export the totals?", 3), _edit(4),
+                             ("text", "Done: totals are exported.", 5)])
+    _, out = _stop(tmp_path, dd, _gh(tmp_path, PRJ), tr)
+    assert out["decision"] == "block" and _record(dd)["conversation"] is False
+
+
+# --- pg-ready --status ------------------------------------------------------------
+
+def _status(tmp_path, dd, *args):
+    import subprocess
+    from test_readygate_helpers import PG_READY
+    env = dict(os.environ, CLAUDE_PLUGIN_DATA=str(dd))
+    return subprocess.run(["sh", str(PG_READY), "--status"] + list(args),
+                          capture_output=True, text=True, env=env, timeout=60)
+
+
+def test_status_lists_the_latest_record_per_session_newest_first(tmp_path):
+    dd = _data(tmp_path, "on", NOT_YET)
+    gh = _gh(tmp_path, PRJ)
+    _stop(tmp_path, dd, gh, sid="older")
+    time.sleep(1.1)
+    _stop(tmp_path, dd, gh, sid="newer")
+    calls = _calls(tmp_path)
+    r = _status(tmp_path, dd)
+    lines = r.stdout.splitlines()
+    assert len(lines) == 2 and "newer" in lines[0] and "older" in lines[1]
+    assert "Not ready" in lines[0] and PR in lines[0]
+    assert lines[0].endswith("Not ready: 0 to fix, 1 to write down")
+    recs = json.loads(_status(tmp_path, dd, "--json").stdout)
+    assert [x["session_id"] for x in recs] == ["newer", "older"]
+    assert _calls(tmp_path) == calls, "the status command ran a judge"
+
+
+def test_status_with_no_records(tmp_path):
+    r = _status(tmp_path, _data(tmp_path, "on", NOT_YET))
+    assert r.returncode == 0 and r.stdout.strip() == "No ready records yet."
