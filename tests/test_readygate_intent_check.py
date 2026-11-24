@@ -194,3 +194,92 @@ def test_the_receipt_records_the_intent_checks(tmp_path):
     assert r.stdout.splitlines()[-1] == (
         "Intent: written before the work started; confirmed: yes (a person wrote at L3, "
         "after the block at L2).")
+
+
+# --- a block a tool printed ---------------------------------------------------------
+
+def test_a_block_a_command_printed_is_the_intent(tmp_path):
+    _, res = _go(tmp_path, [("bash", "./bin/start-run --task export", True, block(), 1),
+                            ("user", "Yes.", 2), ("edit", "/repo/src/export.py", 5), RUN])
+    f = res["facts"]
+    assert f["intent_stated"] is True and f["intent_source"] == "tool_output"
+    assert f["intent"]["goal"] == "let a person save the table as a CSV file"
+    assert f["intent_timing"] == "before_work"
+    assert f["intent_timing_evidence"]["intent"] == "L3"
+    assert f["intent_confirmation"]["verified"] == "yes"
+
+
+def test_a_command_that_only_reads_a_block_back_is_not_a_source(tmp_path):
+    for cmd in ("cat notes/old-pr.md", "gh pr view 7 --json body | jq -r .body",
+                "git show HEAD:PR_BODY.md | head -40"):
+        _, res = _go(tmp_path, [("bash", cmd, True, block(), 1),
+                                ("edit", "/repo/src/export.py", 5), RUN])
+        assert res["facts"]["intent_stated"] is False, cmd
+        assert res["facts"]["intent_timing"] == "none", cmd
+
+
+def test_printing_an_old_pr_body_does_not_make_a_mismatch(tmp_path):
+    items = [("text", block(), 1), ("user", "yes", 2),
+             ("bash", "gh pr view 7 --json body", True, block(target="example/app into dev"), 3),
+             ("edit", "/repo/src/export.py", 5), RUN]
+    _, res = _go(tmp_path, items, pr=pr_json([check_run("unit")], body=block()))
+    assert res["facts"]["intent_mismatch"] is None
+    assert not [o for o in res["overrides"] if o["rule"] == "intent_mismatch"]
+
+
+def test_the_last_block_wins_whoever_wrote_it(tmp_path):
+    _, res = _go(tmp_path, [("text", block(goal="first goal"), 1),
+                            ("bash", "./bin/start-run", True, block(goal="second goal"), 2),
+                            ("edit", "/repo/src/export.py", 5), RUN])
+    assert (res["facts"]["intent_source"], res["facts"]["intent"]["goal"]) == (
+        "tool_output", "second goal")
+    _, res = _go(tmp_path, [("bash", "./bin/start-run", True, block(goal="first goal"), 1),
+                            ("text", block(goal="second goal"), 2),
+                            ("edit", "/repo/src/export.py", 5), RUN])
+    assert (res["facts"]["intent_source"], res["facts"]["intent"]["goal"]) == (
+        "transcript", "second goal")
+
+
+def test_a_block_a_helpers_command_printed_counts(tmp_path):
+    make_helper(tmp_path / "s" / "subagents", "aa1", "toolu_1",
+                [("bash", "./bin/start-run", True, block(), 2)])
+    _, res = _go(tmp_path, [("agent", "start the run", True, "started", 1),
+                            ("edit", "/repo/src/export.py", 5), RUN])
+    f = res["facts"]
+    assert f["intent_source"] == "tool_output"
+    assert f["intent_timing"] == "before_work"
+    assert f["intent_timing_evidence"]["intent"] == "E1/L2"
+
+
+def test_a_file_read_tool_result_is_not_a_source(tmp_path):
+    read = [("raw", {"type": "assistant", "timestamp": ts(1), "message": {
+                "role": "assistant", "content": [{"type": "tool_use", "id": "r1",
+                                                  "name": "Read",
+                                                  "input": {"file_path": "/repo/PR.md"}}]}}),
+            ("raw", {"type": "user", "timestamp": ts(1), "message": {
+                "role": "user", "content": [{"type": "tool_result", "tool_use_id": "r1",
+                                             "content": block()}]}})]
+    _, res = _go(tmp_path, read + [("edit", "/repo/src/export.py", 5), RUN])
+    assert res["facts"]["intent_stated"] is False
+
+
+def test_reads_back():
+    for cmd in ("cat a.md", "cat a.md | grep Goal", "gh pr view 7", "gh api repos/o/r/pulls/7",
+                "git log -1", "sed -n 1,20p body.md",
+                "gh pr view 7 --json body | python3 -c 'import sys; print(sys.stdin.read())'",
+                "python3 - <<'EOF'\nimport os\nos.system('gh pr view 7')\nEOF"):
+        assert rc.reads_back(cmd), cmd
+    for cmd in ("./bin/start-run", "python3 tools/intent.py render", "gh pr create -F b.md",
+                "cat a.md && ./bin/start-run", "echo hi"):
+        assert not rc.reads_back(cmd), cmd
+
+
+def test_a_sample_block_printed_early_does_not_date_a_late_intent(tmp_path):
+    _, res = _go(tmp_path, [
+        ("bash", "./bin/intent-tool render --goal 'a sample goal'", True,
+         block(goal="a sample goal"), 1),
+        ("edit", "/repo/src/export.py", 2), ("text", block(), 4), RUN])
+    f = res["facts"]
+    assert f["intent"]["goal"] == "let a person save the table as a CSV file"
+    assert f["intent_timing"] == "after_work"
+    assert f["intent_timing_evidence"]["intent"] == "L6"

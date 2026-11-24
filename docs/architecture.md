@@ -555,15 +555,30 @@ record. So the session writes an Intent block before it changes anything (the
   case-insensitive, missing fields come back empty, and `Confirmed` is `yes`,
   `assumed`, or empty. `pg-ready --intent-template` prints an empty block.
 - `pg-ready` looks in the PR body first. If the block isn't there, it takes the last
-  block in any assistant message or `Write` or `Edit` content in the transcript.
-- The facts carry `intent_stated`, `intent_source` (`pr`, `transcript`, or null),
+  filled block on the record, by time, in the main transcript and in each helper
+  record it found (up to `--as-of`): in assistant text, in `Write`, `Edit`,
+  `MultiEdit`, or `NotebookEdit` content, or in a Bash command's output. Whichever
+  of those wrote the last block, it wins.
+- A command's output counts only when the command does more than read something
+  back. A command reads back when its text holds `gh pr view`, `gh pr diff`, `gh
+  issue view`, `gh release view`, `gh api`, or `git show`, `log`, `diff`,
+  `cat-file`, or `blame` anywhere, even inside a script it runs, or when every
+  command in it is a file viewer or filter
+  (`cat`, `head`, `tail`, `less`, `grep`, `rg`, `sed`, `awk`, `jq`, `cut`, `sort`,
+  `wc`, `diff`, and the like). A `Read` tool result
+  never counts. So printing an old pull request body doesn't become this session's
+  intent, and it can't make a mismatch with the pull request's block.
+- The facts carry `intent_stated`, `intent_source` (`pr`; `transcript` for assistant
+  text or an edit; `tool_output` for a command's output; or null),
   `intent_confirmed` (`yes`, `assumed`, or null, as code verified it), and `intent`
   (the five fields, with `confirmed` as verified).
 - Code checks the block's timing; the model isn't asked. It reads the main
   transcript and each helper record it found, in time order, up to `--as-of` when
   given:
-  - The block's first appearance is the first filled block in assistant text or in
-    `Write`, `Edit`, `MultiEdit`, or `NotebookEdit` content. A block only in the PR
+  - The block's first appearance is the first filled block from those same sources
+    with the same Goal and Target as the intent in use; a block a command printed
+    dates from its tool result. A different block, such as a sample a test
+    printed, doesn't date the intent. A block only in the PR
     text dates from the first PR body version in its edit history that holds it, or
     from the PR's creation. A block with no date counts as written at the judged
     moment.

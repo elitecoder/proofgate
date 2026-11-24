@@ -1218,13 +1218,21 @@ def _intent_filled(found):
     return ok(found.get("goal")) and ok(found.get("target"))
 
 
-def find_intent(parsed, pr):
-    """(fields, source): the pull request body first, then the LAST filled-in
-    Intent block in any assistant text or Write/Edit content."""
+def find_intent(parsed, pr, events=None):
+    """(fields, source): the pull request body first ("pr"), then the LAST filled
+    block on the record. With events (see intent_events), that's the last one
+    in time from assistant text or an edit ("transcript") or a command's output
+    ("tool_output"); without, the last in assistant text or Write/Edit content."""
     if pr is not None:
         found = intentlib.parse(pr.get("body"))
         if found is not None and _intent_filled(found):
             return found, "pr"
+    if events is not None:
+        last = next((e for e in reversed(events) if e["kind"] == "intent"), None)
+        if last is None:
+            return None, None
+        return intentlib.parse(last["text"]), (
+            "tool_output" if last["via"] == "tool_output" else "transcript")
     for blob in reversed(parsed["blobs"]):
         found = intentlib.parse(blob)
         if found is not None and _intent_filled(found):
@@ -1252,13 +1260,41 @@ def _edit_text(name, ti):
     return str(ti.get("new_string") or ti.get("new_source") or "")
 
 
+READ_BACK_HEADS = {"cat", "head", "tail", "less", "more", "bat", "nl", "grep", "egrep",
+                   "rg", "ag", "sed", "awk", "jq", "yq", "cut", "sort", "uniq", "wc",
+                   "diff", "column", "tr"}
+READ_BACK_SUBS = {"gh": {"pr view", "pr diff", "issue view", "release view", "api"},
+                  "git": {"show", "log", "diff", "cat-file", "blame"}}
+
+
+_READ_BACK_RE = re.compile(r"\bgh\s+(pr\s+(view|diff)|issue\s+view|release\s+view|api)\b"
+                           r"|\bgit\s+(show|log|diff|cat-file|blame)\b")
+
+
+def reads_back(cmd):
+    """True when cmd reads something back: it holds a gh or git read of what
+    already exists anywhere in its text, or every command in it is a file viewer
+    or filter."""
+    if _READ_BACK_RE.search(cmd or ""):
+        return True
+    heads = _raw_heads(cmd)
+    for head, _, rest in heads:
+        subs = pg._sub_tokens(head, rest)
+        key = subs[0] if subs[:1] == ["api"] else " ".join(subs[:2 if head == "gh" else 1])
+        if head not in READ_BACK_HEADS and key not in READ_BACK_SUBS.get(head, ()):
+            return False
+    return True
+
+
 def intent_events(path, prefix="", helper=False):
-    """In order: each filled Intent block (in assistant text or an edit), each
-    edit, and, outside a helper's record, each message from a person. A person's
-    message is a user line that _is_real_prompt accepts: not sidechain, meta, a
-    compact summary, or system-sourced, with no tool result, and not a task
-    notification, command, hook output, or system reminder."""
-    out = []
+    """In order: each filled Intent block, each edit, and, outside a helper's
+    record, each message from a person. A block counts in assistant text, in
+    edit content, and in the output of a Bash command that doesn't only read
+    something back (see reads_back). A person's message is a user line that
+    _is_real_prompt accepts: not sidechain, meta, a compact summary, or
+    system-sourced, with no tool result, and not a task notification, command,
+    hook output, or system reminder."""
+    out, bash = [], {}
     with open(path, encoding="utf-8", errors="replace") as f:
         for n, line in enumerate(f, 1):
             try:
@@ -1272,6 +1308,13 @@ def intent_events(path, prefix="", helper=False):
             msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
             content = msg.get("content")
             if obj.get("type") == "user":
+                for b in content if isinstance(content, list) else []:
+                    if not (isinstance(b, dict) and b.get("type") == "tool_result"):
+                        continue
+                    cmd = bash.get(b.get("tool_use_id"))
+                    text = _result_text(b.get("content"))
+                    if cmd is not None and not reads_back(cmd) and _has_intent(text):
+                        out.append(dict(at, kind="intent", via="tool_output", text=text))
                 if not helper and _is_real_prompt(obj, _user_text(content)):
                     out.append(dict(at, kind="person"))
                 continue
@@ -1282,13 +1325,16 @@ def intent_events(path, prefix="", helper=False):
             for b in content if isinstance(content, list) else []:
                 if not isinstance(b, dict):
                     continue
+                ti = b.get("input") if isinstance(b.get("input"), dict) else {}
                 if b.get("type") == "text" and _has_intent(str(b.get("text") or "")):
-                    out.append(dict(at, kind="intent"))
+                    out.append(dict(at, kind="intent", via="text", text=str(b["text"])))
+                elif b.get("type") == "tool_use" and b.get("name") == "Bash":
+                    bash[b.get("id")] = str(ti.get("command") or "")
                 elif b.get("type") == "tool_use" and b.get("name") in EDIT_TOOLS:
-                    ti = b.get("input") if isinstance(b.get("input"), dict) else {}
                     p = ti.get("file_path") or ti.get("notebook_path") or ti.get("path")
                     if _has_intent(_edit_text(b.get("name"), ti)):
-                        out.append(dict(at, kind="intent"))
+                        out.append(dict(at, kind="intent", via="edit",
+                                        text=_edit_text(b.get("name"), ti)))
                     elif p:
                         out.append(dict(at, kind="edit", path=str(p)))
     return out
@@ -1324,6 +1370,12 @@ def _norm_field(v):
     return " ".join((v or "").lower().split()).rstrip(".")
 
 
+def _same_intent(a, b):
+    """The same intent: the same Goal and Target, ignoring case and spacing."""
+    return a is not None and b is not None and all(
+        _norm_field(a.get(k)) == _norm_field(b.get(k)) for k in ("goal", "target"))
+
+
 def check_intent(parsed, events, intent, source, pr, pr_url, as_of):
     """The Intent block's verified timing, confirmation, and match with the PR.
     Returns the facts to add."""
@@ -1333,7 +1385,8 @@ def check_intent(parsed, events, intent, source, pr, pr_url, as_of):
              if isinstance(f, dict)]
     work = next((e for e in seen if e["kind"] == "edit" and is_work_path(e["path"], files)),
                 None)
-    first = next((e for e in seen if e["kind"] == "intent"), None)
+    first = next((e for e in seen if e["kind"] == "intent"
+                  and _same_intent(intentlib.parse(e["text"]), intent)), None)
     facts = {"intent_timing": "none", "intent_timing_evidence": None,
              "intent_confirmation": None, "intent_mismatch": None}
     if intent is None:
@@ -1371,8 +1424,8 @@ def check_intent(parsed, events, intent, source, pr, pr_url, as_of):
                                     "why": why, "evidence": person["ref"] if person
                                     and verified == "yes" else None}
     if source == "pr":
-        mine = next((intentlib.parse(b) for b in reversed(parsed["blobs"])
-                     if _has_intent(b)), None)
+        mine = next((intentlib.parse(e["text"]) for e in reversed(seen)
+                     if e["kind"] == "intent"), None)
         if mine is not None:
             diff = {k: {"pr": intent.get(k), "transcript": mine.get(k)}
                     for k in ("goal", "target")
@@ -2491,13 +2544,15 @@ def evaluate(args):
         "max_chars": args.max_chars,
         "change": change_stats,
     }
-    intent, intent_source = find_intent(parsed, pr if args.pr else None)
-    facts["intent_stated"] = intent is not None
-    facts["intent_source"] = intent_source
     events = intent_events(args.transcript)
     for ref, path in parsed.get("helper_records") or []:
         events += intent_events(path, ref + "/", helper=True)
     events.sort(key=lambda e: e["epoch"] if e["epoch"] is not None else float("inf"))
+    cut = to_epoch(args.as_of) if args.as_of else None
+    intent, intent_source = find_intent(parsed, pr if args.pr else None, [
+        e for e in events if cut is None or (e["epoch"] is not None and e["epoch"] <= cut)])
+    facts["intent_stated"] = intent is not None
+    facts["intent_source"] = intent_source
     facts.update(check_intent(parsed, events, intent, intent_source,
                               pr if args.pr else None, args.pr, args.as_of))
     if intent is not None:

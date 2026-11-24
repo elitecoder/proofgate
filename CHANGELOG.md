@@ -64,6 +64,11 @@ All notable changes to proofgate are documented here. Format follows
 - The judge counts a successful check on the head commit as support for a claim
   that a suite, lint, or build passes, when the check names that suite. The facts
   name that commit in `checks.head`.
+- `pg-ready` finds an Intent block that a command printed, in the session or a
+  helper, and records `intent_source: tool_output`. The last filled block on the
+  record wins, whatever wrote it. A command that only reads something back (a file
+  viewer, `gh pr view`, `git show`) doesn't count, so printing an old PR body can't
+  pass for this session's intent.
 - **The judge asks what enforces each rule.** For a change that adds or changes a
   rule, the judge lists it with what enforces it (`code`, `instruction`, or
   `nothing`) and the simplest bypass. A rule that no code enforces gets a gap in
