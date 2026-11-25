@@ -2652,6 +2652,10 @@ def parse_args(argv):
     ap.add_argument("--transcript")
     ap.add_argument("--intent-template", action="store_true",
                     help="print an empty Intent block and exit")
+    ap.add_argument("--log", action="store_true",
+                    help="print the judge's log, oldest first: every verdict and what "
+                         "the hooks did with it; --session picks one session; runs no judge")
+    ap.add_argument("--session", help="with --log, the session id or its first characters")
     ap.add_argument("--status", action="store_true",
                     help="print the Stop hook's latest record for each session, newest "
                          "first; runs no judge")
@@ -2672,7 +2676,7 @@ def parse_args(argv):
     ap.add_argument("--helpers-dir",
                     help="folder of helper records (default: <transcript>/subagents)")
     args = ap.parse_args(argv)
-    if args.intent_template or args.status:
+    if args.intent_template or args.status or args.log:
         return args
     if not args.transcript:
         ap.error("the following arguments are required: --transcript")
@@ -2875,6 +2879,15 @@ def main(argv=None):
     args = parse_args(argv)
     if args.intent_template:
         print(intentlib.TEMPLATE)
+        return 0
+    if args.log:
+        import ready_hook
+        rows = [r for r in ready_hook.read_log(pg.data_dir())
+                if str(r.get("session_id")).startswith(args.session or "")]
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            print("\n".join(ready_hook.log_line(r) for r in rows) or "No log lines yet.")
         return 0
     if args.status:
         import ready_hook

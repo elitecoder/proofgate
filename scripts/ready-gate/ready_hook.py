@@ -20,6 +20,11 @@ main session gets the judge's steps after its next Bash call once they're in, if
 the pull request's head and text are still the ones judged; otherwise the Stop
 step hands them over. A Stop that finds an early run still going waits for it.
 
+Every verdict and everything the hooks do with one goes in the session's log,
+ready/log/<session id>.jsonl in the data directory (see log_event): what the
+judge found, what the session was told, how the gaps changed since the last
+verdict, what the person typed since, and how the pull request ended.
+
 merge_step() is the merge gate, run from a PreToolUse hook on Bash. When the
 session runs `gh pr merge` on an open pull request whose repository has
 merge_gate on (ready_repos in config.json), it judges that pull request before
@@ -52,6 +57,9 @@ GH_TIMEOUT_S = 30
 GIT_TIMEOUT_S = 20
 BACKGROUND_TIMEOUT_S = 480
 EARLY_WAIT_S = 300
+LOG_SCHEMA = 1
+LOG_PROMPTS = 5
+LOG_PROMPT_CHARS = 400
 AGENT_WORK = {"defeating_gap", "closable_gap", "contradicted_claim", "unverified_claim",
               "undocumented_gaps", "mechanical", "judge"}
 STATUS_WORDS = {"ready": "Ready", "not_yet": "Not ready", "needs_you": "Needs you",
@@ -428,6 +436,7 @@ def new_record(sid, transcript, url, m, prev, cwd="", title=""):
             "sent_back_gaps": prev.get("sent_back_gaps", []),
             "waits": prev.get("waits", []), "wait_due": False, "run": None, "queued": None,
             "rules_files": [], "pending_checks": [], "early": False, "deliver": False,
+            "head": None, "judge_seconds": None,
             "fingerprint": prev.get("fingerprint"), "error": None}
 
 
@@ -513,6 +522,8 @@ def step(data, dd, cfg, turn_blocks, turn_cap):
         rec, out = judge(rec, job, state, turn_blocks, turn_cap)
         with _Lock(dd, sid):
             _write(dd, rec)
+        log_event(dd, rec, rec["action"], "stop", out.get("block") or out.get("message"),
+                  judged=True)
         return out
     except Exception as e:  # advisory: never block on our own failure
         _write_error(dd, sid, transcript, None, m, cwd, "ready step failed: %s" % e)
@@ -526,10 +537,13 @@ def _write_ended(dd, sid, transcript, m, cwd, ended):
         prev = read_record(dd, sid)
         if prev.get("pr") == ended["url"] and prev.get("status") == state:
             return
+        last = prev if prev.get("pr") == ended["url"] else {}
         rec = new_record(sid, transcript, ended["url"], m, {}, cwd)
         rec.update(status=state, action="stopped")
         rec["summary"] = summary(rec)
         write_json(record_path(dd, sid), rec)
+    log_event(dd, rec, state, "stop", last_status=last.get("status"),
+              last_summary=last.get("summary"), last_time=last.get("time"))
 
 
 def _write_error(dd, sid, transcript, url, m, cwd, err):
@@ -539,6 +553,7 @@ def _write_error(dd, sid, transcript, url, m, cwd, err):
             rec.update(status="error", error=err, action="stopped")
             rec["summary"] = summary(rec)
             write_json(record_path(dd, sid), rec)
+        log_event(dd, rec, "error", "hook")
     except OSError:
         pass
 
@@ -606,7 +621,8 @@ def background(job_path):
                 done.update(run=None, queued=None)
                 _write(dd, done)
                 _mark_pending(dd, sid, done.get("deliver"))
-                return
+            log_event(dd, done, done["action"], job.get("trigger") or "stop", judged=True)
+            return
     except BaseException as e:
         with _Lock(dd, sid):
             cur = read_record(dd, sid)
@@ -643,7 +659,8 @@ def verdict(rec, job, state):
                       "closable": g.get("closable", "not_now")}
                      for g in result.get("gaps") or []],
                error=result.get("error"), pr_title=state["title"],
-               pending_checks=result.get("pending_checks") or [])
+               pending_checks=result.get("pending_checks") or [],
+               head=state["head"], judge_seconds=result.get("judge_seconds"))
     if result["status"] != "error":
         rec["next_step"] = rc.signal_text(result)
     rec["summary"] = summary(rec)
@@ -757,6 +774,129 @@ def status_line(rec):
         rec.get("summary") or "")
 
 
+# --- the session's log -------------------------------------------------------------
+
+def log_path(dd, sid):
+    return os.path.join(dd, "ready", "log", "%s.jsonl" % pg.sanitize_id(sid))
+
+
+def read_log(dd, sid=None):
+    """The log's lines, oldest first: one session's, or every session's."""
+    d = os.path.join(dd, "ready", "log")
+    if sid is not None:
+        names = [os.path.basename(log_path(dd, sid))]
+    else:
+        names = sorted(os.listdir(d)) if os.path.isdir(d) else []
+    rows = []
+    for name in names:
+        try:
+            with open(os.path.join(d, name), encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(row, dict):
+                        rows.append(row)
+        except OSError:
+            continue
+    return rows if sid is not None else sorted(rows, key=lambda r: r.get("time") or "")
+
+
+def _prompts_since(transcript, since):
+    """The last LOG_PROMPTS prompts the person typed after `since` (an ISO time),
+    each clipped to LOG_PROMPT_CHARS. None for `since` gives none."""
+    cut = rc.to_epoch(since) if since else None
+    if cut is None or not transcript or not os.path.isfile(transcript):
+        return []
+    rows = []
+    with open(transcript, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict) or obj.get("type") != "user" or obj.get("isSidechain"):
+                continue
+            content = (obj.get("message") or {}).get("content") if isinstance(
+                obj.get("message"), dict) else None
+            text = rc._user_text(content)
+            at = rc.to_epoch(obj.get("timestamp"))
+            if rc._is_real_prompt(obj, text) and at is not None and at > cut:
+                rows.append({"time": obj.get("timestamp"),
+                             "text": " ".join(text.split())[:LOG_PROMPT_CHARS]})
+    return rows[-LOG_PROMPTS:]
+
+
+def gap_changes(before, now):
+    """Which gaps closed, stayed open, or are new since the last verdict, by id.
+    Two gaps are the same as in rc._same_gap."""
+    return {"closed": [b.get("id") for b in before
+                       if not any(rc._same_gap(b, n) for n in now)],
+            "still_open": [n.get("id") for n in now if any(rc._same_gap(n, b) for b in before)],
+            "new": [n.get("id") for n in now if not any(rc._same_gap(n, b) for b in before)]}
+
+
+def log_event(dd, rec, event, trigger, told=None, judged=False, **extra):
+    """Append one line to the session's log. event is what happened (the record's
+    action, or merged, closed, error, merge_held, merge_allowed,
+    merge_on_the_persons_word, early_steps_dropped); trigger is what started it
+    (stop, open, push, next_command, merge, hook); told is what the session was
+    told. A line for a new verdict (judged) also carries the gaps and how they
+    changed since the last verdict on this pull request. Every line carries what
+    the person typed since the log's last line. Never raises."""
+    try:
+        sid = rec.get("session_id") or ""
+        lines = read_log(dd, sid)
+        row = {"schema": LOG_SCHEMA, "time": rc.iso(time.time()), "session_id": sid,
+               "pr": rec.get("pr"), "event": event, "trigger": trigger,
+               "mode": rec.get("mode"), "head": rec.get("head"), "status": rec.get("status"),
+               "blockers": rec.get("blockers") or [], "summary": rec.get("summary") or "",
+               "sent_back": rec.get("sent_back") or 0, "cap": rec.get("cap"),
+               "question": rec.get("question"), "error": rec.get("error"),
+               "told": told, "judged": bool(judged)}
+        if judged:
+            before = next((l.get("gaps") or [] for l in reversed(lines)
+                           if l.get("judged") and l.get("pr") == rec.get("pr")), None)
+            gaps = rec.get("gaps") or []
+            row.update(gaps=gaps, pending_checks=rec.get("pending_checks") or [],
+                       rules_files=rec.get("rules_files") or [],
+                       judge_seconds=rec.get("judge_seconds"),
+                       user_check_match=(rec.get("user_check") or {}).get("match"),
+                       since_last=None if before is None else gap_changes(before, gaps))
+        row["person_since_last"] = _prompts_since(rec.get("transcript"),
+                                                  lines[-1].get("time") if lines else None)
+        row.update(extra)
+        path = log_path(dd, sid)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
+    except Exception:  # the log never gets in the hook's way
+        pass
+
+
+def log_line(row):
+    """One log line in plain text."""
+    gaps = row.get("gaps")
+    parts = [str(row.get("time")), str(row.get("session_id"))[:8], str(row.get("pr")),
+             "%s -> %s" % (row.get("trigger"), row.get("event")), str(row.get("status"))]
+    if gaps is not None:
+        parts.append("%d gaps" % len(gaps))
+    ch = row.get("since_last")
+    if ch:
+        parts.append("%d closed, %d still open, %d new" % (
+            len(ch["closed"]), len(ch["still_open"]), len(ch["new"])))
+    if row.get("told"):
+        parts.append("told the session")
+    if row.get("person_since_last"):
+        parts.append("%d prompts from the person since" % len(row["person_since_last"]))
+    if row.get("last_status"):
+        parts.append("last verdict: %s" % row["last_status"])
+    if row.get("error"):
+        parts.append("error: %s" % row["error"])
+    return "  ".join(parts)
+
+
 # --- the early judge (PostToolUse on Bash) ---------------------------------------
 
 def _pending_path(dd, sid):
@@ -794,6 +934,8 @@ def _hand_over(dd, rec, job, state, turn_blocks, turn_cap):
     rec, out = route(rec, dict(job, mode="on"), state, turn_blocks, turn_cap)
     _write(dd, rec)
     _mark_pending(dd, rec["session_id"], False)
+    log_event(dd, rec, rec["action"], job.get("trigger") or "stop",
+              out.get("block") or out.get("message"))
     return out
 
 
@@ -826,7 +968,8 @@ def opened_step(data, dd, cfg):
                 url, _, _, err = find_pr(transcript, cwd, parsed)
                 if err or not url:
                     return {}
-            _start_early(dd, cfg, m, sid, transcript, cwd, url, parsed)
+            _start_early(dd, cfg, m, sid, transcript, cwd, url, parsed,
+                         "open" if opened else "push")
             return {}
         if m != "on" or data.get("agent_id"):
             return {}
@@ -842,9 +985,10 @@ def opened_step(data, dd, cfg):
                 rec["deliver"] = False
                 _write(dd, rec)
                 _mark_pending(dd, sid, False)
+                log_event(dd, rec, "early_steps_dropped", "next_command")
                 return {}
             job = {"transcript": transcript, "pr": rec["pr"], "mode": "on",
-                   "last_message": None, "reviews": True}
+                   "last_message": None, "reviews": True, "trigger": "next_command"}
             out = _hand_over(dd, rec, job, state, 0, 1)
         if out.get("block"):
             return {"block": "The readiness judge looked at %s as it stood at %s, while you "
@@ -855,7 +999,7 @@ def opened_step(data, dd, cfg):
         return {}
 
 
-def _start_early(dd, cfg, m, sid, transcript, cwd, url, parsed):
+def _start_early(dd, cfg, m, sid, transcript, cwd, url, parsed, trigger):
     """Start a background run on the pull request as it stands now, unless one
     already covers this state."""
     state, err = pr_state(url)
@@ -864,7 +1008,8 @@ def _start_early(dd, cfg, m, sid, transcript, cwd, url, parsed):
     roots = checkouts(parsed, state, cwd, False)
     fp = fingerprint(parsed, state, roots)
     job = {"session_id": sid, "transcript": transcript, "cwd": cwd, "pr": url,
-           "from_branch": False, "mode": m, "early": True, "last_message": None,
+           "from_branch": False, "mode": m, "early": True, "trigger": trigger,
+           "last_message": None,
            "rules": rules_for(cfg, url, roots),
            "reviews": repo_policy(cfg, url).get("reviews") != "none"}
     with _Lock(dd, sid):
@@ -1050,8 +1195,10 @@ def _gate_one(dd, cfg, sid, transcript, cwd, url, from_branch):
         prev.update(action="merge_on_the_persons_word", gate="merge")
         with _Lock(dd, sid):
             _write(dd, prev)
+        log_event(dd, prev, "merge_on_the_persons_word", "merge")
         return None
-    if judged and prev.get("fingerprint") == fp:
+    fresh = not (judged and prev.get("fingerprint") == fp)
+    if not fresh:
         rec = prev
     else:
         rec = new_record(sid, transcript, url, "on", prev, cwd, state["title"])
@@ -1064,11 +1211,11 @@ def _gate_one(dd, cfg, sid, transcript, cwd, url, from_branch):
         rec["gate"] = "merge"
         with _Lock(dd, sid):
             _write(dd, rec)
-    if rec.get("status") == "error":
-        return None
-    if rec.get("status") == "ready" and not rec.get("pending_checks"):
-        return None
-    return _gate_text(rec, url)
+    go = rec.get("status") == "error" or (
+        rec.get("status") == "ready" and not rec.get("pending_checks"))
+    text = None if go else _gate_text(rec, url)
+    log_event(dd, rec, "merge_allowed" if go else "merge_held", "merge", text, judged=fresh)
+    return text
 
 
 def merge_main():

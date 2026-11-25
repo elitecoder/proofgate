@@ -86,6 +86,11 @@ All notable changes to proofgate are documented here. Format follows
   the files that `ready_rules` in `config.json` lists for the PR's `owner/repo` and
   for `*`, and `.proofgate/ready-rules.md` in the PR's checkout. The record lists
   them in `rules_files`.
+- **The judge keeps a log for each session.** Every verdict and everything a hook
+  does with one adds a line to `ready/log/<session id>.jsonl`: what the session was
+  told, the gaps that closed, stayed open, or are new since the last verdict, what
+  the person typed since, and the last verdict before the PR merged or closed.
+  `pg-ready --log` prints it.
 - **The judge starts as soon as the PR opens.** A `PostToolUse` hook
   (`scripts/ready-gate/opened-gate.sh`) starts the judge in the background after
   `gh pr create`, and after `git push` while the session has an open PR. In `on`,

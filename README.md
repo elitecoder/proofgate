@@ -198,6 +198,10 @@ To have the `Stop` hook judge the session's pull request, set `"ready_gate"`:
 override tokens. To write a rule, see the
 [rules.tsv schema](docs/architecture.md#rulestsv-schema).
 
+The hooks keep a log for each session: every verdict, what the session was told,
+which gaps closed or appeared since the last verdict, what the person typed in
+between, and how the pull request ended. `pg-ready --log` prints it.
+
 To get the judge's steps while the session still works, register
 `scripts/ready-gate/opened-gate.sh` as a `PostToolUse` hook on `Bash`. The judge then
 starts in the background as soon as the session opens a pull request or pushes to

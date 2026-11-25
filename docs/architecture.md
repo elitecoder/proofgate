@@ -677,6 +677,30 @@ record. So the session writes an Intent block before it changes anything (the
   prints the empty Intent block after the Gaps block. It stops once the gap's id or an
   Intent block is in the PR text. Without a PR, there's no such gap.
 
+### The session's log
+
+Every verdict, and everything a hook does with one, adds a line to
+`ready/log/<session id>.jsonl` in the data directory. The record under
+`ready/sessions/` holds only the latest verdict; the log keeps them all, so a person
+can see what the judge did over a session and learn from it. `pg-ready --log` prints
+it oldest first, one plain line each; `--session <id or its first characters>` picks
+one session, and `--json` prints the lines whole. Writing the log never stops a hook.
+
+| Field | What it holds |
+|---|---|
+| `schema` | `1` |
+| `time`, `session_id`, `pr`, `mode`, `head` | When, which session, which PR, `watch` or `on`, and the head commit judged |
+| `event` | What happened: the record's `action` (`sent_back`, `stopped`, `wait_sent`, `waiting`, `not_sent_conversation`, `would_send_back`, `judged_early`), or `merged`, `closed`, `error`, `early_steps_dropped`, `merge_held`, `merge_allowed`, `merge_on_the_persons_word` |
+| `trigger` | What started it: `stop`, `open` (`gh pr create`), `push`, `next_command` (an early verdict handed over), `merge` (the merge gate), or `hook` (an error) |
+| `status`, `blockers`, `summary`, `question`, `error` | The verdict |
+| `sent_back`, `cap` | Send-backs so far, and the cap that ended them |
+| `told` | What the session was told, word for word; null when it was told nothing |
+| `judged` | True when the line carries a new verdict |
+| `gaps`, `pending_checks`, `rules_files`, `judge_seconds`, `user_check_match` | On a new verdict: each gap, the checks still running, the rules files read, how long the judge took, and whether the testing matched what a user expects |
+| `since_last` | On a new verdict after an earlier one on the same PR: the ids of the gaps that `closed`, are `still_open`, and are `new`, matched as across runs |
+| `person_since_last` | The last 5 prompts the person typed since the log's last line, each with its time and its first 400 characters |
+| `last_status`, `last_summary`, `last_time` | On `merged` and `closed`: the last verdict before the PR ended |
+
 ### Judging as soon as the pull request opens
 
 A `PostToolUse` hook on `Bash` (`scripts/ready-gate/opened-gate.sh`, which runs
