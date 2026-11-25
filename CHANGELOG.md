@@ -85,7 +85,9 @@ All notable changes to proofgate are documented here. Format follows
 - **Fix first, write down second.** Each gap now says whether the session can close
   it now (`closable`). Such a gap raises `closable_gap`, which comes before any text
   fix, until the session has been sent back for it once. `pg-ready --previous
-  <verdict or record>` tells the judge that attempt was made.
+  <verdict or record>` tells the judge that attempt was made. After two send-backs
+  that carried review work, a new review gap only has to be written down, so a
+  review of each new commit can't repeat without end.
 - A declined hole that is written in the PR with a ticket or revisit trigger, and
   that no PR claim contradicts, merges as a written gap without the person.
   `hole_needs_person` is raised only for a hole that isn't on record or that a claim

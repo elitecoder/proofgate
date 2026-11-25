@@ -55,6 +55,65 @@ def test_after_one_attempt_the_written_gap_no_longer_blocks(tmp_path):
     assert res["blockers"] == ["undocumented_gaps"]
 
 
+def _review(text, **over):
+    g = gap(text, kind="review")
+    g.update(closable="now", how="run an independent review of it")
+    g.update(over)
+    return g
+
+
+def _sent(tmp_path, rows):
+    prev = tmp_path / "prev.json"
+    prev.write_text(json.dumps({"sent_back_gaps": rows}))
+    return ["--previous", prev]
+
+
+FIRST = {"id": "g-1", "kind": "review", "text": "commit aaa1111 had no review", "round": 1}
+SECOND = {"id": "g-2", "kind": "review", "text": "nobody checked bbb2222 afterwards",
+          "round": 2}
+THIRD = "the scorer edit in ccc3333 was looked at by its author only"
+
+
+def test_after_two_send_backs_for_review_a_new_review_gap_is_not_work(tmp_path):
+    r, res, _ = _go(tmp_path, verdict(evidence=["E1"], gaps=[_review(THIRD)]),
+                    _sent(tmp_path, [FIRST, SECOND]))
+    assert res["status"] == "ready" and res["blockers"] == [] and res["closable_gaps"] == []
+    o = next(o for o in res["overrides"] if o["rule"] == "review_rounds_spent")
+    assert o["detail"] == ("the session was sent back for review work 2 times; %s only "
+                           "has to be written down" % res["gaps"][0]["id"])
+    _, res, _ = _go(tmp_path, verdict(evidence=["E1"], gaps=[_review(THIRD, documented=False)]),
+                    _sent(tmp_path, [FIRST, SECOND]))
+    assert res["blockers"] == ["undocumented_gaps"] and res["text_only"] is True
+
+
+def test_one_send_back_for_review_leaves_a_new_review_gap_as_work(tmp_path):
+    _, res, _ = _go(tmp_path, verdict(evidence=["E1"], gaps=[_review(THIRD)]),
+                    _sent(tmp_path, [FIRST, dict(SECOND, round=1)]))
+    assert res["blockers"] == ["closable_gap"]
+    assert not any(o["rule"] == "review_rounds_spent" for o in res["overrides"])
+
+
+def test_review_send_backs_leave_other_work_alone(tmp_path):
+    _, res, _ = _go(tmp_path, verdict(evidence=["E1"], gaps=[_gap(), _review(THIRD)]),
+                    _sent(tmp_path, [FIRST, SECOND]))
+    assert res["blockers"] == ["closable_gap"]
+    assert [g["text"] for g in res["closable_gaps"]] == ["the export never ran on a real table"]
+
+
+def test_a_review_gap_that_defeats_the_claim_still_blocks(tmp_path):
+    _, res, _ = _go(tmp_path, verdict(evidence=["E1"], gaps=[_review(THIRD, defeats_claim=True)]),
+                    _sent(tmp_path, [FIRST, SECOND]))
+    assert res["blockers"] == ["defeating_gap"]
+
+
+def test_sent_gaps_with_no_round_count_as_one_send_back():
+    old = [{"kind": "review", "text": "a"}, {"kind": "review", "text": "b"}]
+    assert rc.review_rounds(old) == 1
+    assert rc.review_rounds(old + [dict(SECOND)]) == 2
+    assert rc.review_rounds([{"kind": "proof", "text": "c", "round": 1},
+                             {"kind": "proof", "text": "d", "round": 2}]) == 0
+
+
 def test_a_not_now_gap_keeps_todays_rules(tmp_path):
     g = _gap(closable="not_now", how="", why_not="needs production access")
     r, res, _ = _go(tmp_path, verdict(evidence=["E1"], gaps=[g]))

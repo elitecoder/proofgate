@@ -538,7 +538,7 @@ def judge(rec, job, state, turn_blocks, turn_cap):
             out = _send_back(rec, m, rec["next_step"], turn_blocks, turn_cap)
             if out.get("block"):
                 rec["sent_back_gaps"] = rec["sent_back_gaps"] + [
-                    g for g in rec["closable_gaps"]
+                    dict(g, round=rec["sent_back"]) for g in rec["closable_gaps"]
                     if not any(rc._same_gap(g, s) for s in rec["sent_back_gaps"])]
     elif result["status"] == "needs_you" or (result["status"] == "not_yet" and not agent):
         rec["action"] = "stopped"

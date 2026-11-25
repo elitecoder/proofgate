@@ -248,6 +248,28 @@ def test_the_session_cap_ends_the_loop(tmp_path):
     assert out is None and rec["sent_back"] == 6 and rec["cap"] == "session"
 
 
+def test_review_work_is_sent_back_twice_then_only_written_down(tmp_path):
+    def reply(text):
+        g = gap(text, kind="review", documented=True)
+        g.update(closable="now", how="run an independent review of it")
+        return verdict(evidence=["E1"], gaps=[g])
+    texts = ["commit aaa1111 had no review", "nobody checked bbb2222 afterwards",
+             "the scorer edit in ccc3333 was looked at by its author only"]
+    dd = _data(tmp_path, "on", reply(texts[0]))
+    gh = _gh(tmp_path, PRJ)
+    outs = []
+    for n, text in enumerate(texts):
+        (tmp_path / "reply.json").write_text(json.dumps(reply(text)))
+        (tmp_path / "pr.json").write_text(json.dumps(dict(PRJ, headRefOid="feed000%d" % n)))
+        outs.append(_stop(tmp_path, dd, gh)[1])
+    assert outs[0]["decision"] == "block" and outs[1]["decision"] == "block"
+    assert outs[2] is None and _calls(tmp_path) == 3
+    rec = _record(dd)
+    assert [(g["text"], g["round"]) for g in rec["sent_back_gaps"]] == [(texts[0], 1),
+                                                                         (texts[1], 2)]
+    assert rec["status"] == "ready" and rec["sent_back"] == 2 and rec["cap"] is None
+
+
 def test_the_turn_cap_ends_the_loop(tmp_path):
     dd = _data(tmp_path, "on", NOT_YET)
     (dd / "state").mkdir(parents=True)

@@ -393,7 +393,10 @@ or lies outside the stated intent's scope, with `why_not`. A missing value reads
 `closable_gap`, which comes before any text fix (code's step replaces the judge's
 own, recorded as `closable_first`), and it's left out of the text step
 even when it's written down. `text_only` is false while one remains. After the
-session has been sent back for it once, the gap follows the usual rules. The
+session has been sent back for it once, the gap follows the usual rules. After two
+send-backs that carried review work, a new `review` gap follows the usual rules too
+(code records `review_rounds_spent`), so a review of each new commit can't repeat
+without end; a review gap that defeats the claim still blocks. The
 result's `closable_gaps` lists them. Across runs, a gap counts as the same when it
 has the same id, or the same kind and two or more shared words of four or more
 letters, at least half of the shorter gap's; a gap reworded with few shared words is
@@ -766,7 +769,7 @@ version 1:
 | `user_check` | What a user expects, what was tested, and whether they match |
 | `gaps` | Each gap's `id`, `kind`, `text`, `documented`, and `closable` |
 | `closable_gaps` | The gaps the session can close now and hasn't been sent back for |
-| `sent_back`, `sent_back_gaps` | How many times the hook sent this session back, and the gaps it was sent back for |
+| `sent_back`, `sent_back_gaps` | How many times the hook sent this session back, and the gaps it was sent back for, each with the `round` (send-back number) that carried it |
 | `waits`, `wait_due` | The head commits it waited on, and whether a wait was due this time |
 | `action` | `sent_back`, `wait_sent`, `would_send_back`, `waiting`, `not_sent_conversation`, or `stopped` |
 | `conversation` | Whether the last turn read as a conversation |

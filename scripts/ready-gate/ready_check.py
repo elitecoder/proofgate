@@ -2302,10 +2302,22 @@ def _same_gap(a, b):
             and shared * 2 >= min(len(wa), len(wb)))
 
 
+REVIEW_ROUNDS_MAX = 2
+
+
+def review_rounds(attempted):
+    """How many send-backs already carried review work. Gaps with no round count
+    as one send-back."""
+    return len({a.get("round") for a in attempted if a.get("kind") == "review"})
+
+
 def closable_now(gaps, attempted):
     """Gaps the session can close now and hasn't been sent back for yet. A
-    defeating gap blocks as defeating_gap instead."""
+    defeating gap blocks as defeating_gap instead. After REVIEW_ROUNDS_MAX
+    send-backs that carried review work, a review gap is no longer work."""
+    spent = review_rounds(attempted) >= REVIEW_ROUNDS_MAX
     return [g for g in gaps if g.get("closable") == "now" and g["defeats_claim"] is not True
+            and not (spent and g["kind"] == "review")
             and not any(_same_gap(g, a) for a in attempted)]
 
 
@@ -2404,6 +2416,15 @@ def decide(verdict, facts, items_by_id, shown_ids, scope, doc_text, attempted=()
     problems, pending, mech_overrides = mechanical_state(facts, verdict["mechanical"])
     overrides += mech_overrides
     work = closable_now(gaps, attempted)
+    if review_rounds(attempted) >= REVIEW_ROUNDS_MAX:
+        held = [g["id"] for g in gaps if g.get("closable") == "now" and g["kind"] == "review"
+                and g["defeats_claim"] is not True
+                and not any(_same_gap(g, a) for a in attempted)]
+        if held:
+            overrides.append({"rule": "review_rounds_spent",
+                              "detail": "the session was sent back for review work %d "
+                                        "times; %s only has to be written down"
+                                        % (REVIEW_ROUNDS_MAX, ", ".join(held))})
     steps = blocker_steps(gaps, verdict["claims"], problems, block, work)
     blockers = [n for names, _ in steps for n in names]
     text_only = bool(blockers) and set(blockers) <= TEXT_BLOCKERS
