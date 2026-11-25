@@ -155,8 +155,9 @@ def test_watch_records_and_never_blocks(tmp_path):
                         "time", "mode", "status", "summary", "blockers", "question",
                         "next_step", "user_check", "gaps", "closable_gaps", "action", "cap",
                         "conversation", "sent_back", "sent_back_gaps", "waits", "wait_due",
-                        "run", "queued", "fingerprint", "error", "rules_files"}
-    assert rec["rules_files"] == []
+                        "run", "queued", "fingerprint", "error", "rules_files",
+                        "pending_checks"}
+    assert rec["rules_files"] == [] and rec["pending_checks"] == []
     assert rec["cwd"] == str(tmp_path) and rec["pr_title"] == "Add export"
     assert rec["summary"] == "Not ready: 0 to fix, 1 to write down"
     assert rec["run"] is None and rec["queued"] is None

@@ -198,6 +198,14 @@ To have the `Stop` hook judge the session's pull request, set `"ready_gate"`:
 override tokens. To write a rule, see the
 [rules.tsv schema](docs/architecture.md#rulestsv-schema).
 
+For a repository where sessions merge their own pull requests (`gh pr merge`, with
+or without `--admin`), turn on the merge gate. It judges at the merge command and
+holds the merge until the verdict is ready and no check is still running:
+`"ready_repos": {"owner/repo": {"merge_gate": "on", "reviews": "none"}}`.
+`"reviews": "none"` says pull requests there merge without a review, so a missing
+review isn't a gap. Register `scripts/ready-gate/merge-gate.sh` as a `PreToolUse`
+hook on `Bash`.
+
 To give the judge a repository's standing rules, commit them to
 `.proofgate/ready-rules.md` in that repository, or list files in `config.json`:
 `"ready_rules": {"owner/repo": ["/path/to/rules.md"], "*": ["/path/to/all.md"]}`.

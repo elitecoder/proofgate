@@ -12,12 +12,20 @@ on judges in the hook, since its answer decides whether the session goes on,
 and sends the session back for work the agent can do, unless the last turn is
 a conversation (see conversational). The step is advisory: any error lets the
 session stop, and the record carries the error.
+
+merge_step() is the merge gate, run from a PreToolUse hook on Bash. When the
+session runs `gh pr merge` on an open pull request whose repository has
+merge_gate on (ready_repos in config.json), it judges that pull request before
+the merge and denies the call unless the verdict is ready with no check still
+running. It shares the session's record and send-back count with the Stop step.
+Any error lets the merge go on.
 """
 import fcntl
 import hashlib
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -86,8 +94,22 @@ def _calls(cmd, head, *subs):
     """The argument tokens of each real `head sub ...` call in a shell command.
     Text that only mentions the command (a quoted string, a heredoc body, a
     search pattern, a comment) isn't a call."""
-    return [rest for h, rest in pg.parse_heads(cmd or "")
-            if h == head and pg._sub_tokens(h, rest, len(subs)) == list(subs)]
+    out = []
+    for seg in pg.segments(cmd or ""):
+        try:
+            toks = shlex.split(seg)
+        except ValueError:
+            toks = seg.split()
+        j, wrapped = 0, False
+        while j < len(toks) and (pg._ASSIGN_RE.match(toks[j])
+                                 or os.path.basename(toks[j]) in pg.WRAPPERS
+                                 or (wrapped and toks[j].startswith("-"))):
+            wrapped = wrapped or os.path.basename(toks[j]) in pg.WRAPPERS
+            j += 1
+        if (j < len(toks) and os.path.basename(toks[j]) == head
+                and pg._sub_tokens(head, toks[j + 1:], len(subs)) == list(subs)):
+            out.append(toks[j + 1:])
+    return out
 
 
 def _opened_pr(it):
@@ -253,12 +275,26 @@ def checkouts(parsed, state, cwd, from_branch):
 
 
 RULES_FILE = os.path.join(".proofgate", "ready-rules.md")
+NO_REVIEWS_RULES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "no-reviews.md")
+
+
+def repo_policy(cfg, url):
+    """The ready_repos entry in config.json for the pull request's "owner/repo",
+    else the one for "*", else {}. merge_gate: on turns the merge gate on for the
+    repository. reviews: none says its pull requests merge without a review."""
+    m = rc._PR_URL_RE.match(url or "")
+    conf = cfg.get("ready_repos") if isinstance(cfg.get("ready_repos"), dict) else {}
+    for key in (["%s/%s" % m.group(2, 3)] if m else []) + ["*"]:
+        if isinstance(conf.get(key), dict):
+            return conf[key]
+    return {}
 
 
 def rules_for(cfg, url, roots):
     """The rules files the judge reads for this pull request: the ready_rules
     entries in config.json for its "owner/repo" and for "*", then
-    .proofgate/ready-rules.md in each checkout. A file that doesn't exist is left
+    .proofgate/ready-rules.md in each checkout, then the no-review rules when
+    the repository's policy says reviews: none. A file that doesn't exist is left
     out."""
     m = rc._PR_URL_RE.match(url or "")
     conf = cfg.get("ready_rules") if isinstance(cfg.get("ready_rules"), dict) else {}
@@ -268,6 +304,8 @@ def rules_for(cfg, url, roots):
         paths += [v] if isinstance(v, str) else [p for p in v or [] if isinstance(p, str)]
     paths = [os.path.expanduser(p) for p in paths] + [os.path.join(r, RULES_FILE)
                                                       for r in roots]
+    if repo_policy(cfg, url).get("reviews") == "none":
+        paths.append(NO_REVIEWS_RULES)
     return [p for p in dict.fromkeys(paths) if os.path.isfile(p)]
 
 
@@ -381,7 +419,7 @@ def new_record(sid, transcript, url, m, prev, cwd="", title=""):
             "sent_back": prev.get("sent_back", 0),
             "sent_back_gaps": prev.get("sent_back_gaps", []),
             "waits": prev.get("waits", []), "wait_due": False, "run": None, "queued": None,
-            "rules_files": [],
+            "rules_files": [], "pending_checks": [],
             "fingerprint": prev.get("fingerprint"), "error": None}
 
 
@@ -440,7 +478,8 @@ def step(data, dd, cfg, turn_blocks, turn_cap):
         job = {"session_id": sid, "transcript": transcript, "cwd": cwd, "pr": url,
                "from_branch": from_branch, "mode": m,
                "last_message": data.get("last_assistant_message"),
-               "rules": rules_for(cfg, url, roots)}
+               "rules": rules_for(cfg, url, roots),
+               "reviews": repo_policy(cfg, url).get("reviews") != "none"}
         with _Lock(dd, sid):
             prev = read_record(dd, sid)
             prev = prev if prev.get("pr") == url else {}
@@ -578,7 +617,8 @@ def judge(rec, job, state, turn_blocks, turn_cap):
                       and g.get("decision", "none") == "none",
                       "closable": g.get("closable", "not_now")}
                      for g in result.get("gaps") or []],
-               error=result.get("error"), pr_title=state["title"])
+               error=result.get("error"), pr_title=state["title"],
+               pending_checks=result.get("pending_checks") or [])
     if result["status"] != "error":
         rec["next_step"] = rc.signal_text(result)
     out = {}
@@ -598,7 +638,7 @@ def judge(rec, job, state, turn_blocks, turn_cap):
         rec["action"] = "stopped"
         if rec["question"]:
             out = {"message": "pg-ready needs you: %s" % rec["question"]}
-    elif wait_due(result, state, time.time()):
+    elif wait_due(result, state, time.time(), job.get("reviews", True)):
         rec["wait_due"] = True
         if state["head"] in rec["waits"]:
             rec["action"] = "waiting"
@@ -621,15 +661,18 @@ def _write(dd, rec):
                                              "time": rec["time"]})
 
 
-def wait_due(result, state, now):
+def wait_due(result, state, now, reviews=True):
     """A wait is due when checks are still running, or the head was pushed within
-    RECENT_PUSH_S and no review has posted, and nothing else is left to do."""
+    RECENT_PUSH_S and no review has posted, and nothing else is left to do. A
+    repository whose pull requests merge without a review (reviews false) never
+    waits for one."""
     if result["status"] != "ready":
         return False
     if result.get("waiting_on_checks"):
         return True
     pushed = rc.to_epoch(state.get("last_commit"))
-    return pushed is not None and now - pushed < RECENT_PUSH_S and not state["reviews"]
+    return (reviews and pushed is not None and now - pushed < RECENT_PUSH_S
+            and not state["reviews"])
 
 
 def wait_text(url):
@@ -681,5 +724,200 @@ def status_line(rec):
         rec.get("summary") or "")
 
 
+# --- the merge gate (PreToolUse on Bash) ----------------------------------------
+
+MERGE_VALUE_FLAGS = {"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--subject",
+                     "--match-head-commit", "-A", "--author-email"}
+_MERGE_WORD_RE = re.compile(
+    r"\b(admin[- ]?merge|merge\s+(it|this|that|anyway|now|the\s+pr)|go\s+ahead\s+and\s+merge|"
+    r"ship\s+it)\b", re.I)
+
+
+def merge_targets(cmd):
+    """[(selector, repo)] for each real `gh pr merge` call in a shell command:
+    the number, URL, or branch it names (None for the current branch) and its
+    -R/--repo value (None when it gives none)."""
+    out = []
+    for rest in _calls(cmd, "gh", "pr", "merge"):
+        repo, sel, skip, after = None, None, False, False
+        for i, t in enumerate(rest):
+            if skip:
+                skip = False
+            elif t in ("-R", "--repo"):
+                repo, skip = (rest[i + 1] if i + 1 < len(rest) else None), True
+            elif t.startswith("--repo="):
+                repo = t[len("--repo="):]
+            elif t in MERGE_VALUE_FLAGS:
+                skip = True
+            elif t.startswith("-"):
+                continue
+            elif not after:
+                after = t == "merge"
+            elif sel is None:
+                sel = t
+        out.append((sel, repo))
+    return out
+
+
+def _cd_target(cmd, cwd):
+    """The folder a leading `cd <dir>` in the command moves to, else cwd."""
+    for rest in _calls(cmd, "cd"):
+        d = os.path.expanduser(rest[0]) if rest else ""
+        d = d if os.path.isabs(d) else os.path.join(cwd, d)
+        return d if os.path.isdir(d) else cwd
+    return cwd
+
+
+def _person_said_merge(transcript, since):
+    """True when a prompt the person typed after `since` (an ISO time) tells the
+    session to merge."""
+    cut = rc.to_epoch(since)
+    said = False
+    with open(transcript, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict) or obj.get("type") != "user" or obj.get("isSidechain"):
+                continue
+            content = (obj.get("message") or {}).get("content") if isinstance(
+                obj.get("message"), dict) else None
+            text = rc._user_text(content)
+            at = rc.to_epoch(obj.get("timestamp"))
+            if rc._is_real_prompt(obj, text) and cut is not None and at is not None and at > cut:
+                said = bool(_MERGE_WORD_RE.search(text))
+    return said
+
+
+def _gate_text(rec, url):
+    """Why the merge is denied, for the session."""
+    head = "The readiness judge holds this merge of %s." % url
+    if rec.get("status") == "ready":
+        return ("%s It's merge-ready, but these checks are still running: %s. Wait for them "
+                "to finish, then merge." % (head, ", ".join(rec.get("pending_checks") or [])))
+    lines = [head]
+    if rec.get("cap") == "session":
+        lines.append("It was sent back %d times already, so a person decides now. Stop and "
+                     "tell them what is still open." % SESSION_CAP)
+    if rec.get("status") == "needs_you":
+        lines.append("It needs a person: %s Stop and ask them; don't merge." % (
+            rec.get("question") or "read the verdict."))
+    if rec.get("next_step"):
+        lines.append(rec["next_step"])
+    lines.append("Do the steps, then run the merge again; the judge looks again then. If the "
+                 "person tells you to merge anyway, the merge goes through.")
+    return "\n\n".join(lines)
+
+
+def merge_step(data, dd, cfg):
+    """The merge gate. Returns {"deny": reason} to stop the merge, or {}.
+
+    For each real `gh pr merge` call in the Bash command, on an open pull request
+    whose repository has merge_gate on: reuse the session's verdict when nothing
+    that can change it changed, else judge now (as the Stop step does in on, with
+    the same record and send-back count). The merge goes on when the verdict is
+    ready and no check is still running, or when the person told the session to
+    merge after the last verdict. A selector the gate can't read (a shell
+    variable), a pull request that isn't open, and any error let the merge go on."""
+    cmd = str((data.get("tool_input") or {}).get("command") or "")
+    sid = str(data.get("session_id") or "")
+    transcript = str(data.get("transcript_path") or "")
+    try:
+        targets = merge_targets(cmd)
+        if not targets or not sid or not os.path.isfile(transcript):
+            return {}
+        cwd = _cd_target(cmd, str(data.get("cwd") or ""))
+        for sel, repo in targets:
+            if sel and ("$" in sel or "`" in sel):
+                continue
+            out, err = _gh(["pr", "view"] + ([sel] if sel else [])
+                           + (["-R", repo] if repo else [])
+                           + ["--json", "url,state"], cwd)
+            if err or not out:
+                continue
+            try:
+                info = json.loads(out)
+            except ValueError:
+                continue
+            url = info.get("url") if isinstance(info, dict) else None
+            if not url or info.get("state") != "OPEN":
+                continue
+            policy = repo_policy(cfg, url)
+            if policy.get("merge_gate") != "on":
+                continue
+            reason = _gate_one(dd, cfg, sid, transcript, cwd, url, sel is None)
+            if reason:
+                return {"deny": reason}
+        return {}
+    except Exception as e:  # advisory: never hold a merge on our own failure
+        _write_error(dd, sid, transcript, None, "on", "", "merge gate failed: %s" % e)
+        return {}
+
+
+def _gate_one(dd, cfg, sid, transcript, cwd, url, from_branch):
+    """Judge one pull request for the merge gate. Returns the deny reason, or
+    None to let the merge go on."""
+    parsed = rc.parse_transcript(transcript)
+    state, err = pr_state(url)
+    if err:
+        _write_error(dd, sid, transcript, url, "on", cwd, err)
+        return None
+    roots = checkouts(parsed, state, cwd, from_branch)
+    fp = fingerprint(parsed, state, roots)
+    with _Lock(dd, sid):
+        prev = read_record(dd, sid)
+    prev = prev if prev.get("pr") == url else {}
+    judged = prev.get("status") in ("ready", "not_yet", "needs_you") and not prev.get("error")
+    if judged and prev["status"] != "ready" and _person_said_merge(transcript, prev.get("time")):
+        prev.update(action="merge_on_the_persons_word", gate="merge")
+        with _Lock(dd, sid):
+            _write(dd, prev)
+        return None
+    if judged and prev.get("fingerprint") == fp:
+        rec = prev
+    else:
+        rec = new_record(sid, transcript, url, "on", prev, cwd, state["title"])
+        rec["fingerprint"] = fp
+        job = {"session_id": sid, "transcript": transcript, "cwd": cwd, "pr": url,
+               "from_branch": from_branch, "mode": "on", "last_message": None,
+               "rules": rules_for(cfg, url, roots),
+               "reviews": repo_policy(cfg, url).get("reviews") != "none"}
+        rec, _ = judge(rec, job, state, 0, 1)
+        rec["gate"] = "merge"
+        with _Lock(dd, sid):
+            _write(dd, rec)
+    if rec.get("status") == "error":
+        return None
+    if rec.get("status") == "ready" and not rec.get("pending_checks"):
+        return None
+    return _gate_text(rec, url)
+
+
+def merge_main():
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    if not isinstance(data, dict) or data.get("tool_name") not in (None, "Bash"):
+        return 0
+    dd = pg.data_dir()
+    try:
+        with open(os.path.join(dd, "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("ready_repos"), dict):
+        return 0
+    out = merge_step(data, dd, cfg)
+    if out.get("deny"):
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": out["deny"]}}))
+    return 0
+
+
 if __name__ == "__main__" and sys.argv[1:2] == ["--background"]:
     background(sys.argv[2])
+elif __name__ == "__main__" and sys.argv[1:2] == ["--merge-gate"]:
+    sys.exit(merge_main())

@@ -86,6 +86,17 @@ All notable changes to proofgate are documented here. Format follows
   the files that `ready_rules` in `config.json` lists for the PR's `owner/repo` and
   for `*`, and `.proofgate/ready-rules.md` in the PR's checkout. The record lists
   them in `rules_files`.
+- **A merge gate for repositories where sessions merge their own PRs.** With
+  `"merge_gate": "on"` for a repository under `ready_repos` in `config.json`, a
+  `PreToolUse` hook (`scripts/ready-gate/merge-gate.sh`) judges the PR when the
+  session runs `gh pr merge` on it. The merge goes on when the verdict is ready and
+  no check is still running; otherwise the call is denied with the next step. A
+  prompt from the person, after the verdict, that tells the session to merge lets it
+  through. It shares the session's record and send-back count with the `Stop` step,
+  and any error lets the merge go on.
+- **A repository can say its PRs merge without a review.** With `"reviews": "none"`
+  under `ready_repos`, a missing review isn't a gap, and the ready step doesn't wait
+  for one after a push. Findings from a review that ran still need a fix or an answer.
 - **The ready step judges only the session's own PR.** The PR on the checkout's
   branch counts when the session or a helper opened it, pushed its head branch, or
   edited one of its files. A command that only mentions `gh pr create` or `git

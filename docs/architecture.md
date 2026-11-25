@@ -677,6 +677,43 @@ record. So the session writes an Intent block before it changes anything (the
   prints the empty Intent block after the Gaps block. It stops once the gap's id or an
   Intent block is in the PR text. Without a PR, there's no such gap.
 
+### The merge gate
+
+Some repositories merge by the session's own `gh pr merge`, often with `--admin` and
+inside the turn. There the `Stop` step only ever sees a merged pull request. The
+merge gate judges at the merge itself. It's a `PreToolUse` hook on `Bash`
+(`scripts/ready-gate/merge-gate.sh`, which runs `ready_hook.py --merge-gate`), and it
+acts only on a repository whose `ready_repos` entry in `config.json` says
+`"merge_gate": "on"`:
+
+```json
+"ready_repos": {
+  "owner/repo": {"merge_gate": "on", "reviews": "none"},
+  "*": {}
+}
+```
+
+1. **Read the call.** Each real `gh pr merge` call in the command, parsed as the shell
+   reads it: the number, URL, or branch it names (the current branch when it names
+   none), and `-R`/`--repo`. Text that only mentions a merge isn't a call. A leading
+   `cd <dir>` sets the folder.
+2. **Find the pull request** with `gh pr view <selector> --json url,state`. One that
+   isn't open, a selector the gate can't read (a shell variable), and a repository
+   without `merge_gate: on` let the merge go on.
+3. **Judge.** The gate reuses the session's verdict when the fingerprint is unchanged.
+   Otherwise it judges now, as the `Stop` step does in `on`, with the same record,
+   rules files, and send-back count.
+4. **Decide.** The merge goes on when the verdict is `ready` and no check is still
+   running. Otherwise the hook denies the call, and the reason carries the next step
+   (or the question, or the checks to wait for). The session does the steps and runs
+   the merge again.
+5. **The person's word.** A prompt the person typed after the last verdict that tells
+   the session to merge lets the merge through; the record's `action` is
+   `merge_on_the_persons_word`. An order given before the verdict doesn't.
+
+Any error lets the merge go on, and the record carries it. The gate doesn't see a
+merge made another way (`gh api`, the web page, a push to the base branch).
+
 ### The ready step in the Stop hook
 
 With `ready_gate` set to `watch` or `on` in `config.json`, the `Stop` hook also runs
@@ -726,7 +763,11 @@ call (240 seconds) and its `gh` reads.
    PR as `--rules`. The rules files are the `ready_rules` entries in `config.json`
    for the PR's `owner/repo` and for `*` (each a path or a list of paths), then
    `.proofgate/ready-rules.md` in each of the PR's checkouts. A file that doesn't
-   exist is left out. The record lists the files in `rules_files`.
+   exist is left out. The record lists the files in `rules_files`. When the
+   repository's `ready_repos` entry says `"reviews": "none"`, the judge also reads
+   `scripts/ready-gate/no-reviews.md` (a missing review isn't a gap; findings from a
+   review that ran still need a fix or an answer), and the step never waits for a
+   review after a push.
    - In `watch`, the judge runs in the background, and the hook returns at once. The
      background run has its own process group and no stdin, stdout, or stderr of the
      hook's, so nothing holds the session's terminal. The record reads `running`,
@@ -779,6 +820,8 @@ version 1:
 | `gaps` | Each gap's `id`, `kind`, `text`, `documented`, and `closable` |
 | `closable_gaps` | The gaps the session can close now and hasn't been sent back for |
 | `rules_files` | The rules files the judge read for this PR |
+| `pending_checks` | The checks still running at the verdict |
+| `gate` | `merge` when the merge gate wrote the record |
 | `sent_back`, `sent_back_gaps` | How many times the hook sent this session back, and the gaps it was sent back for, each with the `round` (send-back number) that carried it |
 | `waits`, `wait_due` | The head commits it waited on, and whether a wait was due this time |
 | `action` | `sent_back`, `wait_sent`, `would_send_back`, `waiting`, `not_sent_conversation`, or `stopped` |
