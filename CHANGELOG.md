@@ -86,6 +86,8 @@ All notable changes to proofgate are documented here. Format follows
   the files that `ready_rules` in `config.json` lists for the PR's `owner/repo` and
   for `*`, and `.proofgate/ready-rules.md` in the PR's checkout. The record lists
   them in `rules_files`.
+- The ready step starts each turn's block count at zero when the claims check is
+  off. A count left by an earlier turn no longer ends the send-backs early.
 - **The judge keeps a log for each session.** Every verdict and everything a hook
   does with one adds a line to `ready/log/<session id>.jsonl`: what the session was
   told, the gaps that closed, stayed open, or are new since the last verdict, what

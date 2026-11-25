@@ -347,6 +347,8 @@ def ready_step(data, dd, cfg, sid, active):
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))), "ready-gate"))
     import ready_hook
+    if not active:
+        write_count(dd, sid, 0)
     count = read_count(dd, sid, active)
     out = ready_hook.step(data, dd, cfg, count, MAX_BLOCKS_PER_TURN)
     if out.get("block"):

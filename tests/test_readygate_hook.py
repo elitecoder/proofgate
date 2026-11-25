@@ -394,6 +394,30 @@ def test_rules_for_every_repository_and_rules_in_the_checkout(tmp_path):
     assert ready_hook.rules_for({"ready_rules": ["not a map"]}, PR, []) == []
 
 
+def test_a_new_turn_starts_its_count_at_zero_with_the_claims_check_off(tmp_path):
+    texts = {1: "the export never ran on a real table", 2: "no changelog line was added",
+             3: "the import path skips large files", 4: "the help text names an old command"}
+
+    def reply(n):
+        g = gap(texts[n], kind="leftover", documented=True)
+        g.update(closable="now", how="close it")
+        (tmp_path / "reply.json").write_text(json.dumps(verdict(evidence=["E1"], gaps=[g])))
+        (tmp_path / "pr.json").write_text(json.dumps(dict(PRJ, headRefOid="feed000%d" % n)))
+    dd = _data(tmp_path, "on", NOT_YET)
+    gh = _gh(tmp_path, PRJ)
+    reply(1)
+    assert _stop(tmp_path, dd, gh)[1]["decision"] == "block", "turn 1"
+    assert _stop(tmp_path, dd, gh)[1] is None, "turn 2 starts with nothing changed"
+    reply(2)
+    assert _stop(tmp_path, dd, gh, active=True)[1]["decision"] == "block"
+    reply(3)
+    assert _stop(tmp_path, dd, gh, active=True)[1]["decision"] == "block", \
+        "two send-backs in turn 2, whatever turn 1 left"
+    reply(4)
+    assert _stop(tmp_path, dd, gh, active=True)[1] is None
+    assert _record(dd)["cap"] == "turn" and _record(dd)["sent_back"] == 3
+
+
 def test_the_turn_cap_ends_the_loop(tmp_path):
     dd = _data(tmp_path, "on", NOT_YET)
     (dd / "state").mkdir(parents=True)
