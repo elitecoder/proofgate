@@ -86,6 +86,12 @@ All notable changes to proofgate are documented here. Format follows
   the files that `ready_rules` in `config.json` lists for the PR's `owner/repo` and
   for `*`, and `.proofgate/ready-rules.md` in the PR's checkout. The record lists
   them in `rules_files`.
+- **The judge starts as soon as the PR opens.** A `PostToolUse` hook
+  (`scripts/ready-gate/opened-gate.sh`) starts the judge in the background after
+  `gh pr create`, and after `git push` while the session has an open PR. In `on`,
+  the session gets the judge's steps after its next command, when the PR's head and
+  text are still the ones judged. A `Stop` waits for an early run that is still
+  going and hands its verdict over without judging again.
 - **A merge gate for repositories where sessions merge their own PRs.** With
   `"merge_gate": "on"` for a repository under `ready_repos` in `config.json`, a
   `PreToolUse` hook (`scripts/ready-gate/merge-gate.sh`) judges the PR when the

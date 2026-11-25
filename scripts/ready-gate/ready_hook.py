@@ -13,6 +13,13 @@ and sends the session back for work the agent can do, unless the last turn is
 a conversation (see conversational). The step is advisory: any error lets the
 session stop, and the record carries the error.
 
+opened_step() is the early judge, run from a PostToolUse hook on Bash. When the
+session or a helper opens a pull request (`gh pr create`) or pushes (`git push`)
+while it has one open, the judge starts in the background at once. In on, the
+main session gets the judge's steps after its next Bash call once they're in, if
+the pull request's head and text are still the ones judged; otherwise the Stop
+step hands them over. A Stop that finds an early run still going waits for it.
+
 merge_step() is the merge gate, run from a PreToolUse hook on Bash. When the
 session runs `gh pr merge` on an open pull request whose repository has
 merge_gate on (ready_repos in config.json), it judges that pull request before
@@ -44,6 +51,7 @@ RECENT_PUSH_S = 600
 GH_TIMEOUT_S = 30
 GIT_TIMEOUT_S = 20
 BACKGROUND_TIMEOUT_S = 480
+EARLY_WAIT_S = 300
 AGENT_WORK = {"defeating_gap", "closable_gap", "contradicted_claim", "unverified_claim",
               "undocumented_gaps", "mechanical", "judge"}
 STATUS_WORDS = {"ready": "Ready", "not_yet": "Not ready", "needs_you": "Needs you",
@@ -419,7 +427,7 @@ def new_record(sid, transcript, url, m, prev, cwd="", title=""):
             "sent_back": prev.get("sent_back", 0),
             "sent_back_gaps": prev.get("sent_back_gaps", []),
             "waits": prev.get("waits", []), "wait_due": False, "run": None, "queued": None,
-            "rules_files": [], "pending_checks": [],
+            "rules_files": [], "pending_checks": [], "early": False, "deliver": False,
             "fingerprint": prev.get("fingerprint"), "error": None}
 
 
@@ -480,6 +488,8 @@ def step(data, dd, cfg, turn_blocks, turn_cap):
                "last_message": data.get("last_assistant_message"),
                "rules": rules_for(cfg, url, roots),
                "reviews": repo_policy(cfg, url).get("reviews") != "none"}
+        if m == "on":
+            _wait_for_early(dd, sid, url)
         with _Lock(dd, sid):
             prev = read_record(dd, sid)
             prev = prev if prev.get("pr") == url else {}
@@ -490,6 +500,8 @@ def step(data, dd, cfg, turn_blocks, turn_cap):
                 return {}
             if prev.get("fingerprint") == fp and not prev.get("error") \
                     and prev.get("status") != "running":
+                if m == "on" and prev.get("action") == "judged_early":
+                    return _hand_over(dd, prev, job, state, turn_blocks, turn_cap)
                 if prev.get("action") == "wait_sent":
                     prev["action"] = "waiting"
                     write_json(record_path(dd, sid), prev)
@@ -577,7 +589,14 @@ def background(job_path):
             state, err = pr_state(job["pr"])
             if err:
                 raise RuntimeError(err)
-            done, _ = judge(dict(rec), job, state, 0, 0)
+            if job.get("early"):
+                done = verdict(rec, job, state)
+                work = done["status"] == "not_yet" and bool(set(done["blockers"]) & AGENT_WORK)
+                done.update(action="judged_early", early=True, head=state["head"],
+                            text_sha=state["text_sha"],
+                            deliver=job["mode"] == "on" and work)
+            else:
+                done, _ = judge(dict(rec), job, state, 0, 0)
             with _Lock(dd, sid):
                 cur = read_record(dd, sid)
                 if (cur.get("run") or {}).get("token") != job["token"]:
@@ -586,6 +605,7 @@ def background(job_path):
                     continue
                 done.update(run=None, queued=None)
                 _write(dd, done)
+                _mark_pending(dd, sid, done.get("deliver"))
                 return
     except BaseException as e:
         with _Lock(dd, sid):
@@ -599,6 +619,11 @@ def background(job_path):
 
 def judge(rec, job, state, turn_blocks, turn_cap):
     """Run pg-ready and route its result. Returns (record, hook output)."""
+    return route(verdict(rec, job, state), job, state, turn_blocks, turn_cap)
+
+
+def verdict(rec, job, state):
+    """Run pg-ready and put its verdict on a copy of the record."""
     rec = dict(rec)
     argv = ["--transcript", job["transcript"], "--pr", job["pr"]]
     if rec["sent_back_gaps"]:
@@ -621,10 +646,18 @@ def judge(rec, job, state, turn_blocks, turn_cap):
                pending_checks=result.get("pending_checks") or [])
     if result["status"] != "error":
         rec["next_step"] = rc.signal_text(result)
+    rec["summary"] = summary(rec)
+    return rec
+
+
+def route(rec, job, state, turn_blocks, turn_cap):
+    """Decide what the hook does with a judged record: send the session back,
+    ask the person, wait for checks, or let it stop. Returns (record, hook
+    output)."""
     out = {}
     agent = set(rec["blockers"]) & AGENT_WORK
     m = job["mode"]
-    if result["status"] == "not_yet" and agent:
+    if rec["status"] == "not_yet" and agent:
         rec["conversation"] = conversational(job["transcript"], job.get("last_message"))
         if rec["conversation"] and m == "on":
             rec["action"] = "not_sent_conversation"
@@ -634,11 +667,11 @@ def judge(rec, job, state, turn_blocks, turn_cap):
                 rec["sent_back_gaps"] = rec["sent_back_gaps"] + [
                     dict(g, round=rec["sent_back"]) for g in rec["closable_gaps"]
                     if not any(rc._same_gap(g, s) for s in rec["sent_back_gaps"])]
-    elif result["status"] == "needs_you" or (result["status"] == "not_yet" and not agent):
+    elif rec["status"] == "needs_you" or (rec["status"] == "not_yet" and not agent):
         rec["action"] = "stopped"
         if rec["question"]:
             out = {"message": "pg-ready needs you: %s" % rec["question"]}
-    elif wait_due(result, state, time.time(), job.get("reviews", True)):
+    elif wait_due(rec, state, time.time(), job.get("reviews", True)):
         rec["wait_due"] = True
         if state["head"] in rec["waits"]:
             rec["action"] = "waiting"
@@ -661,14 +694,14 @@ def _write(dd, rec):
                                              "time": rec["time"]})
 
 
-def wait_due(result, state, now, reviews=True):
+def wait_due(rec, state, now, reviews=True):
     """A wait is due when checks are still running, or the head was pushed within
     RECENT_PUSH_S and no review has posted, and nothing else is left to do. A
     repository whose pull requests merge without a review (reviews false) never
     waits for one."""
-    if result["status"] != "ready":
+    if rec["status"] != "ready":
         return False
-    if result.get("waiting_on_checks"):
+    if rec.get("pending_checks"):
         return True
     pushed = rc.to_epoch(state.get("last_commit"))
     return (reviews and pushed is not None and now - pushed < RECENT_PUSH_S
@@ -722,6 +755,150 @@ def status_line(rec):
     return "%s  %-9s  %s  %s  %s" % (rec.get("time"), STATUS_WORDS.get(
         rec.get("status"), rec.get("status")), rec.get("pr"), rec.get("session_id"),
         rec.get("summary") or "")
+
+
+# --- the early judge (PostToolUse on Bash) ---------------------------------------
+
+def _pending_path(dd, sid):
+    return os.path.join(dd, "ready", "pending", pg.sanitize_id(sid))
+
+
+def _mark_pending(dd, sid, on):
+    """The marker opened-gate.sh looks for before it starts Python: this session
+    has steps from an early run to hand over."""
+    path = _pending_path(dd, sid)
+    if on:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8"):
+            pass
+    elif os.path.exists(path):
+        os.remove(path)
+
+
+def _wait_for_early(dd, sid, url):
+    """Wait, up to EARLY_WAIT_S, for an early run on this pull request that's
+    still going, so the Stop step hands over its verdict."""
+    deadline = time.time() + EARLY_WAIT_S
+    while time.time() < deadline:
+        rec = read_record(dd, sid)
+        if not (rec.get("pr") == url and rec.get("status") == "running" and rec.get("early")
+                and _alive((rec.get("run") or {}).get("pid"))):
+            return
+        time.sleep(1)
+
+
+def _hand_over(dd, rec, job, state, turn_blocks, turn_cap):
+    """Route a verdict an early run left, as the Stop step in on would have, and
+    write the record. Call with the session's lock held. Returns the hook output."""
+    rec = dict(rec, mode="on", deliver=False)
+    rec, out = route(rec, dict(job, mode="on"), state, turn_blocks, turn_cap)
+    _write(dd, rec)
+    _mark_pending(dd, rec["session_id"], False)
+    return out
+
+
+def opened_step(data, dd, cfg):
+    """The early judge. Returns {"block": steps} to hand the main session the
+    judge's steps, or {}.
+
+    After a real `gh pr create` call, the pull request it printed is judged in the
+    background at once; after a real `git push`, the session's own open pull
+    request is. A run that is going takes the newer state as one more round. After
+    any other Bash call in the main session, in on, steps that an early run left
+    are handed over when the pull request's head and text are still the ones
+    judged; a verdict on an older state is dropped, and the Stop step judges."""
+    m = mode(cfg)
+    cmd = str((data.get("tool_input") or {}).get("command") or "")
+    sid = str(data.get("session_id") or "")
+    transcript = str(data.get("transcript_path") or "")
+    cwd = str(data.get("cwd") or "")
+    if m == "off" or not sid or not os.path.isfile(transcript):
+        return {}
+    try:
+        opened = bool(_calls(cmd, "gh", "pr", "create"))
+        if opened or _calls(cmd, "git", "push"):
+            parsed = rc.parse_transcript(transcript)
+            url = None
+            if opened:
+                found = _PR_URL_RE.findall(json.dumps(data.get("tool_response")))
+                url = found[-1] if found else None
+            if not url:
+                url, _, _, err = find_pr(transcript, cwd, parsed)
+                if err or not url:
+                    return {}
+            _start_early(dd, cfg, m, sid, transcript, cwd, url, parsed)
+            return {}
+        if m != "on" or data.get("agent_id"):
+            return {}
+        with _Lock(dd, sid):
+            rec = read_record(dd, sid)
+            if not rec.get("deliver") or rec.get("status") != "not_yet":
+                _mark_pending(dd, sid, False)
+                return {}
+            state, err = pr_state(rec["pr"])
+            if err:
+                return {}
+            if (state["head"], state["text_sha"]) != (rec.get("head"), rec.get("text_sha")):
+                rec["deliver"] = False
+                _write(dd, rec)
+                _mark_pending(dd, sid, False)
+                return {}
+            job = {"transcript": transcript, "pr": rec["pr"], "mode": "on",
+                   "last_message": None, "reviews": True}
+            out = _hand_over(dd, rec, job, state, 0, 1)
+        if out.get("block"):
+            return {"block": "The readiness judge looked at %s as it stood at %s, while you "
+                             "worked.\n\n%s" % (rec["pr"], str(state["head"])[:8], out["block"])}
+        return {}
+    except Exception as e:  # advisory: never get in the session's way
+        _write_error(dd, sid, transcript, None, m, cwd, "early judge failed: %s" % e)
+        return {}
+
+
+def _start_early(dd, cfg, m, sid, transcript, cwd, url, parsed):
+    """Start a background run on the pull request as it stands now, unless one
+    already covers this state."""
+    state, err = pr_state(url)
+    if err:
+        return
+    roots = checkouts(parsed, state, cwd, False)
+    fp = fingerprint(parsed, state, roots)
+    job = {"session_id": sid, "transcript": transcript, "cwd": cwd, "pr": url,
+           "from_branch": False, "mode": m, "early": True, "last_message": None,
+           "rules": rules_for(cfg, url, roots),
+           "reviews": repo_policy(cfg, url).get("reviews") != "none"}
+    with _Lock(dd, sid):
+        prev = read_record(dd, sid)
+        prev = prev if prev.get("pr") == url else {}
+        if prev.get("status") == "running" and _alive((prev.get("run") or {}).get("pid")):
+            if prev.get("fingerprint") != fp and prev.get("queued") != fp:
+                prev["queued"] = fp
+                write_json(record_path(dd, sid), prev)
+            return
+        if prev.get("fingerprint") == fp and not prev.get("error"):
+            return
+        rec = new_record(sid, transcript, url, m, prev, cwd, state["title"])
+        rec.update(fingerprint=fp, early=True)
+        _start_background(dd, rec, job)
+
+
+def opened_main():
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    if not isinstance(data, dict) or data.get("tool_name") not in (None, "Bash"):
+        return 0
+    dd = pg.data_dir()
+    try:
+        with open(os.path.join(dd, "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    out = opened_step(data, dd, cfg if isinstance(cfg, dict) else {})
+    if out.get("block"):
+        print(json.dumps({"decision": "block", "reason": out["block"]}))
+    return 0
 
 
 # --- the merge gate (PreToolUse on Bash) ----------------------------------------
@@ -921,3 +1098,5 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--background"]:
     background(sys.argv[2])
 elif __name__ == "__main__" and sys.argv[1:2] == ["--merge-gate"]:
     sys.exit(merge_main())
+elif __name__ == "__main__" and sys.argv[1:2] == ["--opened"]:
+    sys.exit(opened_main())

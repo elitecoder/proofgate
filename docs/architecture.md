@@ -677,6 +677,31 @@ record. So the session writes an Intent block before it changes anything (the
   prints the empty Intent block after the Gaps block. It stops once the gap's id or an
   Intent block is in the PR text. Without a PR, there's no such gap.
 
+### Judging as soon as the pull request opens
+
+A `PostToolUse` hook on `Bash` (`scripts/ready-gate/opened-gate.sh`, which runs
+`ready_hook.py --opened`) starts the judge early, so its steps reach the session
+while it still works and before it asks a person to approve. It follows `ready_gate`.
+
+1. **Start.** After a real `gh pr create` call, by the session or a helper, the pull
+   request it printed is judged in the background at once. After a real `git push`,
+   the session's own open pull request is. The hook returns at once. A run that is
+   going takes a newer state as one more round, and the same state isn't judged
+   twice. The record's `action` is `judged_early`, with the `head` and `text_sha` it
+   judged.
+2. **Hand over.** In `on`, when the verdict leaves work the session can do, the record
+   says `deliver`, and a marker under `ready/pending/` tells the wrapper to look.
+   After the main session's next `Bash` call, the hook hands it the steps (a
+   `PostToolUse` `block` with the reason), counted as one send-back. It hands them
+   over only when the pull request's head and text are still the ones judged; a
+   verdict on an older state is dropped. A helper is never handed the steps.
+3. **At the stop.** A `Stop` that finds an early run still going waits for it, up to
+   300 seconds. A `Stop` at the judged state hands the early verdict over without
+   judging again. Any other `Stop` judges as usual.
+
+In `watch`, the early run only writes the record. Without a marker, the wrapper
+exits before it starts Python, so other `Bash` calls cost nothing.
+
 ### The merge gate
 
 Some repositories merge by the session's own `gh pr merge`, often with `--admin` and
@@ -822,6 +847,7 @@ version 1:
 | `rules_files` | The rules files the judge read for this PR |
 | `pending_checks` | The checks still running at the verdict |
 | `gate` | `merge` when the merge gate wrote the record |
+| `early`, `deliver`, `head`, `text_sha` | An early run made the verdict; its steps still wait to be handed over; the head and text it judged |
 | `sent_back`, `sent_back_gaps` | How many times the hook sent this session back, and the gaps it was sent back for, each with the `round` (send-back number) that carried it |
 | `waits`, `wait_due` | The head commits it waited on, and whether a wait was due this time |
 | `action` | `sent_back`, `wait_sent`, `would_send_back`, `waiting`, `not_sent_conversation`, or `stopped` |

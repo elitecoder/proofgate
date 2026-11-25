@@ -198,6 +198,11 @@ To have the `Stop` hook judge the session's pull request, set `"ready_gate"`:
 override tokens. To write a rule, see the
 [rules.tsv schema](docs/architecture.md#rulestsv-schema).
 
+To get the judge's steps while the session still works, register
+`scripts/ready-gate/opened-gate.sh` as a `PostToolUse` hook on `Bash`. The judge then
+starts in the background as soon as the session opens a pull request or pushes to
+one, and hands over its steps after the session's next command.
+
 For a repository where sessions merge their own pull requests (`gh pr merge`, with
 or without `--admin`), turn on the merge gate. It judges at the merge command and
 holds the merge until the verdict is ready and no check is still running:
