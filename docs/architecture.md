@@ -623,7 +623,9 @@ record. So the session writes an Intent block before it changes anything (the
   proof, the user check, the claims, and enforcement on those items, the PR
   section, and the facts only, and to name other efforts in `other_work`. Code then
   holds the verdict to it:
-  - Cited proof outside the scope adds a proof gap (`proof_outside_pr`).
+  - Cited proof outside the scope adds a proof gap (`proof_outside_pr`) when no cited
+    proof inside the scope is left. When some is left, code only records
+    `proof_partly_outside_pr`.
   - A user check whose evidence is all outside the scope reads as `no`
     (`user_check_outside_pr`).
   - A supported claim whose cited ids are all outside the scope reads as

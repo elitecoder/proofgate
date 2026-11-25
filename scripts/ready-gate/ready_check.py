@@ -2168,11 +2168,15 @@ def code_gaps(verdict, facts, items_by_id, shown_ids):
     outside = [i for i in valid if scope is not None and i not in scope]
     valid = [i for i in valid if i not in outside]
     bad = [i for i in cited if i not in valid and i not in outside]
-    if outside:
+    if outside and not valid:
         text = ("Proof is rated %s, but cited %s is other work in the session, not this "
                 "pull request's." % (level, ", ".join(outside)))
         gaps.append(_code_gap(text))
         overrides.append({"rule": "proof_outside_pr", "detail": text})
+    elif outside:
+        overrides.append({"rule": "proof_partly_outside_pr",
+                          "detail": "cited %s is other work in the session; the proof "
+                                    "rests on %s" % (", ".join(outside), ", ".join(valid))})
     if not cited or bad:
         text = ("Proof is rated %s, but no evidence is cited for it." % level
                 if not cited else

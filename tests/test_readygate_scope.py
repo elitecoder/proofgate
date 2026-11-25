@@ -57,6 +57,15 @@ def test_proof_from_other_work_is_not_proof_for_the_pr(tmp_path):
     assert "proof_outside_pr" in [o["rule"] for o in res["overrides"]]
 
 
+def test_proof_that_also_cites_other_work_still_stands(tmp_path):
+    r, res, _ = _go(tmp_path, verdict(evidence=["E1", "E2"]))
+    assert not [g for g in res["gaps"] if "other work in the session" in g["text"]]
+    o = next(o for o in res["overrides"] if o["rule"] == "proof_partly_outside_pr")
+    assert o["detail"] == "cited E2 is other work in the session; the proof rests on E1"
+    assert "proof_outside_pr" not in [o["rule"] for o in res["overrides"]]
+    assert res["status"] == "ready" and res["blockers"] == [], res["blockers"]
+
+
 def test_a_user_check_resting_on_other_work_reads_as_no(tmp_path):
     uc = {"expects": "a person exports a CSV", "tested_as": "the linter's tests",
           "match": "partly", "evidence": ["E2"], "missing": "a real export"}
