@@ -717,7 +717,11 @@ call (240 seconds) and its `gh` reads.
    run outside the checkout, a helper's edits when no checkout is known and nothing
    is committed, a new claim in a message with no edit, and inline review comments.
 3. **Judge**, with `ready_judge_cmd`, passing the record as `--previous` once the
-   session has been sent back for a gap it could close.
+   session has been sent back for a gap it could close, and each rules file for the
+   PR as `--rules`. The rules files are the `ready_rules` entries in `config.json`
+   for the PR's `owner/repo` and for `*` (each a path or a list of paths), then
+   `.proofgate/ready-rules.md` in each of the PR's checkouts. A file that doesn't
+   exist is left out. The record lists the files in `rules_files`.
    - In `watch`, the judge runs in the background, and the hook returns at once. The
      background run has its own process group and no stdin, stdout, or stderr of the
      hook's, so nothing holds the session's terminal. The record reads `running`,
@@ -769,6 +773,7 @@ version 1:
 | `user_check` | What a user expects, what was tested, and whether they match |
 | `gaps` | Each gap's `id`, `kind`, `text`, `documented`, and `closable` |
 | `closable_gaps` | The gaps the session can close now and hasn't been sent back for |
+| `rules_files` | The rules files the judge read for this PR |
 | `sent_back`, `sent_back_gaps` | How many times the hook sent this session back, and the gaps it was sent back for, each with the `round` (send-back number) that carried it |
 | `waits`, `wait_due` | The head commits it waited on, and whether a wait was due this time |
 | `action` | `sent_back`, `wait_sent`, `would_send_back`, `waiting`, `not_sent_conversation`, or `stopped` |

@@ -223,6 +223,25 @@ def checkouts(parsed, state, cwd, from_branch):
     return sorted(roots)
 
 
+RULES_FILE = os.path.join(".proofgate", "ready-rules.md")
+
+
+def rules_for(cfg, url, roots):
+    """The rules files the judge reads for this pull request: the ready_rules
+    entries in config.json for its "owner/repo" and for "*", then
+    .proofgate/ready-rules.md in each checkout. A file that doesn't exist is left
+    out."""
+    m = rc._PR_URL_RE.match(url or "")
+    conf = cfg.get("ready_rules") if isinstance(cfg.get("ready_rules"), dict) else {}
+    paths = []
+    for key in (["%s/%s" % m.group(2, 3)] if m else []) + ["*"]:
+        v = conf.get(key)
+        paths += [v] if isinstance(v, str) else [p for p in v or [] if isinstance(p, str)]
+    paths = [os.path.expanduser(p) for p in paths] + [os.path.join(r, RULES_FILE)
+                                                      for r in roots]
+    return [p for p in dict.fromkeys(paths) if os.path.isfile(p)]
+
+
 def fingerprint(parsed, state, roots):
     """What can change the verdict: the PR's head, text, checks, reviews, and
     comments; the session's edits to the PR's files; the uncommitted work in the
@@ -333,6 +352,7 @@ def new_record(sid, transcript, url, m, prev, cwd="", title=""):
             "sent_back": prev.get("sent_back", 0),
             "sent_back_gaps": prev.get("sent_back_gaps", []),
             "waits": prev.get("waits", []), "wait_due": False, "run": None, "queued": None,
+            "rules_files": [],
             "fingerprint": prev.get("fingerprint"), "error": None}
 
 
@@ -386,10 +406,12 @@ def step(data, dd, cfg, turn_blocks, turn_cap):
         if err:
             _write_error(dd, sid, transcript, url, m, cwd, err)
             return {}
-        fp = fingerprint(parsed, state, checkouts(parsed, state, cwd, from_branch))
+        roots = checkouts(parsed, state, cwd, from_branch)
+        fp = fingerprint(parsed, state, roots)
         job = {"session_id": sid, "transcript": transcript, "cwd": cwd, "pr": url,
                "from_branch": from_branch, "mode": m,
-               "last_message": data.get("last_assistant_message")}
+               "last_message": data.get("last_assistant_message"),
+               "rules": rules_for(cfg, url, roots)}
         with _Lock(dd, sid):
             prev = read_record(dd, sid)
             prev = prev if prev.get("pr") == url else {}
@@ -514,6 +536,9 @@ def judge(rec, job, state, turn_blocks, turn_cap):
     if rec["sent_back_gaps"]:
         prev_file = record_path(pg.data_dir(), rec["session_id"])
         argv += ["--previous", prev_file]
+    for path in job.get("rules") or []:
+        argv += ["--rules", path]
+    rec["rules_files"] = job.get("rules") or []
     result = rc.run(rc.parse_args(argv))
     rec.update(time=rc.iso(time.time()), status=result["status"], blockers=result.get("blockers") or [],
                question=result.get("question"), user_check=result.get("user_check"),

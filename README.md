@@ -198,6 +198,11 @@ To have the `Stop` hook judge the session's pull request, set `"ready_gate"`:
 override tokens. To write a rule, see the
 [rules.tsv schema](docs/architecture.md#rulestsv-schema).
 
+To give the judge a repository's standing rules, commit them to
+`.proofgate/ready-rules.md` in that repository, or list files in `config.json`:
+`"ready_rules": {"owner/repo": ["/path/to/rules.md"], "*": ["/path/to/all.md"]}`.
+A testing rule counts toward proof, and a scope or target rule counts toward fit.
+
 ## Uninstall
 
 ```

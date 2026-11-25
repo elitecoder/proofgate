@@ -82,6 +82,10 @@ All notable changes to proofgate are documented here. Format follows
   for work it can do, sends it back once per head commit to wait on running checks,
   and stops at 6 send-backs a session or the shared per-turn cap. Any error lets the
   session stop. The `Stop` hook's timeout is now 480 seconds.
+- **The `Stop` hook's ready step reads a repository's rules.** It passes the judge
+  the files that `ready_rules` in `config.json` lists for the PR's `owner/repo` and
+  for `*`, and `.proofgate/ready-rules.md` in the PR's checkout. The record lists
+  them in `rules_files`.
 - **Fix first, write down second.** Each gap now says whether the session can close
   it now (`closable`). Such a gap raises `closable_gap`, which comes before any text
   fix, until the session has been sent back for it once. `pg-ready --previous

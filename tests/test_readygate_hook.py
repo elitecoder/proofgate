@@ -8,6 +8,8 @@ from test_readygate_helpers import (
     check_run, gap, make_transcript, pr_json, ready_check as rc, ts, verdict)
 from test_verifygate_helpers import run_stop, stop_payload
 
+import ready_hook  # noqa: E402  (test_readygate_helpers puts scripts/ready-gate on the path)
+
 PR = "https://github.com/example/app/pull/7"
 
 
@@ -152,7 +154,8 @@ def test_watch_records_and_never_blocks(tmp_path):
                         "time", "mode", "status", "summary", "blockers", "question",
                         "next_step", "user_check", "gaps", "closable_gaps", "action", "cap",
                         "conversation", "sent_back", "sent_back_gaps", "waits", "wait_due",
-                        "run", "queued", "fingerprint", "error"}
+                        "run", "queued", "fingerprint", "error", "rules_files"}
+    assert rec["rules_files"] == []
     assert rec["cwd"] == str(tmp_path) and rec["pr_title"] == "Add export"
     assert rec["summary"] == "Not ready: 0 to fix, 1 to write down"
     assert rec["run"] is None and rec["queued"] is None
@@ -268,6 +271,50 @@ def test_review_work_is_sent_back_twice_then_only_written_down(tmp_path):
     assert [(g["text"], g["round"]) for g in rec["sent_back_gaps"]] == [(texts[0], 1),
                                                                          (texts[1], 2)]
     assert rec["status"] == "ready" and rec["sent_back"] == 2 and rec["cap"] is None
+
+
+RULE = "A changed file outside src/ is a fit gap."
+
+
+def _rules_run(tmp_path, mode, ready_rules):
+    seen = tmp_path / "seen.txt"
+    (tmp_path / "reply.json").write_text(json.dumps(NOT_YET))
+    dd = _data(tmp_path, mode, NOT_YET, ready_rules=ready_rules,
+               ready_judge_cmd="cat > '%s'; cat '%s'" % (seen, tmp_path / "reply.json"))
+    _stop(tmp_path, dd, _gh(tmp_path, PRJ))
+    rec = _record(dd)
+    return rec, seen.read_text()
+
+
+def test_the_judge_reads_the_rules_listed_for_the_prs_repository(tmp_path):
+    mine = tmp_path / "app-rules.md"
+    mine.write_text(RULE)
+    other = tmp_path / "other-rules.md"
+    other.write_text("A rule for another repository.")
+    for mode in ("on", "watch"):
+        rec, prompt = _rules_run(tmp_path, mode, {"example/app": [str(mine)],
+                                                  "example/other": [str(other)]})
+        assert rec["rules_files"] == [str(mine)], mode
+        assert "=== RULES THE PERSON GAVE ===" in prompt and RULE in prompt
+        assert "A rule for another repository." not in prompt
+
+
+def test_with_no_rules_listed_the_prompt_has_no_rules_section(tmp_path):
+    rec, prompt = _rules_run(tmp_path, "on", {"example/other": ["/nope.md"]})
+    assert rec["rules_files"] == [] and "=== RULES THE PERSON GAVE ===" not in prompt
+
+
+def test_rules_for_every_repository_and_rules_in_the_checkout(tmp_path):
+    everywhere = tmp_path / "all.md"
+    everywhere.write_text("x")
+    root = tmp_path / "checkout"
+    (root / ".proofgate").mkdir(parents=True)
+    (root / ".proofgate" / "ready-rules.md").write_text("y")
+    cfg = {"ready_rules": {"*": str(everywhere), "example/app": [str(tmp_path / "gone.md")]}}
+    assert ready_hook.rules_for(cfg, PR, [str(root), str(tmp_path / "bare")]) == [
+        str(everywhere), str(root / ".proofgate" / "ready-rules.md")]
+    assert ready_hook.rules_for({}, PR, []) == []
+    assert ready_hook.rules_for({"ready_rules": ["not a map"]}, PR, []) == []
 
 
 def test_the_turn_cap_ends_the_loop(tmp_path):
