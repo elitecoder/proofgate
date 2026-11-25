@@ -20,7 +20,8 @@ def _gh(tmp_path, pr, branch_pr=True, missing=False, states=None):
     d = tmp_path / "fakebin"
     d.mkdir(exist_ok=True)
     (tmp_path / "pr.json").write_text(json.dumps(pr))
-    (tmp_path / "branch.json").write_text(json.dumps({"url": PR, "state": "OPEN"}))
+    (tmp_path / "branch.json").write_text(json.dumps({
+        "url": PR, "state": "OPEN", "headRefName": "feat-export", "files": pr.get("files")}))
     sd = tmp_path / "states"
     sd.mkdir(exist_ok=True)
     for n, (state, head) in (states or {}).items():
@@ -271,6 +272,80 @@ def test_review_work_is_sent_back_twice_then_only_written_down(tmp_path):
     assert [(g["text"], g["round"]) for g in rec["sent_back_gaps"]] == [(texts[0], 1),
                                                                          (texts[1], 2)]
     assert rec["status"] == "ready" and rec["sent_back"] == 2 and rec["cap"] is None
+
+
+def _other_work(tmp_path, extra=()):
+    """A session that never touched the PR's files."""
+    return make_transcript(tmp_path / "t.jsonl", [
+        ("user", "Tidy the notes.", 0), ("edit", "/repo/notes/plan.txt", 1),
+        ("bash", "./notes.sh --check", True, "ok", 2)] + list(extra))
+
+
+def _not_judged(tmp_path, dd):
+    assert _record(dd) is None and _calls(tmp_path) == 0
+
+
+def test_another_sessions_pr_on_the_checkouts_branch_is_not_this_sessions(tmp_path):
+    dd = _data(tmp_path, "on", NOT_YET)
+    _, out = _stop(tmp_path, dd, _gh(tmp_path, PRJ), _other_work(tmp_path))
+    assert out is None
+    _not_judged(tmp_path, dd)
+
+
+def test_the_checkouts_pr_is_the_sessions_when_it_pushed_the_branch(tmp_path):
+    dd = _data(tmp_path, "on", NOT_YET)
+    tr = _other_work(tmp_path, [("bash", "git -C /repo push -u origin feat-export", True,
+                                 "pushed", 3)])
+    _, out = _stop(tmp_path, dd, _gh(tmp_path, PRJ), tr)
+    assert out["decision"] == "block" and _record(dd)["pr"] == PR
+
+
+def test_text_that_mentions_gh_pr_create_does_not_open_a_pr(tmp_path):
+    url = "https://github.com/example/app/pull/7"
+    mentions = [
+        ("bash", "cat > scan.py <<'EOF'\nif 'gh pr create' in cmd:\n    print(url)\nEOF\n"
+                 "python3 scan.py", True, url, 3),
+        ("bash", "grep -rn 'gh pr create' logs/", True, "logs/a.txt: gh pr create -> %s" % url, 4),
+        ("bash", "echo \"next: gh pr create --head feat-7\"  # gh pr create", True, url, 5)]
+    dd = _data(tmp_path, "on", NOT_YET)
+    gh = _gh(tmp_path, PRJ, branch_pr=False, states={7: ("OPEN", "feat-7")})
+    _, out = _stop(tmp_path, dd, gh, _session(tmp_path, mentions))
+    assert out is None
+    _not_judged(tmp_path, dd)
+
+
+def test_text_that_mentions_git_push_does_not_push_a_branch(tmp_path):
+    url = "https://github.com/example/app/pull/7"
+    mentions = [
+        ("bash", "echo 'later: git push origin feat-7'", True, "later: git push origin feat-7", 3),
+        ("bash", "python3 - <<'EOF'\nprint('git push origin feat-7')\nEOF", True,
+         "git push origin feat-7", 4),
+        ("bash", "gh pr list", True, url, 5)]
+    dd = _data(tmp_path, "on", NOT_YET)
+    gh = _gh(tmp_path, PRJ, branch_pr=False, states={7: ("OPEN", "feat-7")})
+    _, out = _stop(tmp_path, dd, gh, _session(tmp_path, mentions))
+    assert out is None
+    _not_judged(tmp_path, dd)
+
+
+def test_real_calls_are_told_from_mentions():
+    calls = ready_hook._calls
+    assert calls("cd /repo && gh pr create -F body.md", "gh", "pr", "create") == [
+        ["pr", "create", "-F", "body.md"]]
+    assert calls("gh -R example/app pr create --fill | tee out.txt", "gh", "pr", "create")
+    assert calls("env GH_TOKEN=x gh pr create --fill", "gh", "pr", "create")
+    assert not calls("grep -rn 'gh pr create' .", "gh", "pr", "create")
+    assert not calls("echo gh pr create", "gh", "pr", "create")
+    assert not calls("cat <<'EOF'\ngh pr create --fill\nEOF", "gh", "pr", "create")
+    assert not calls("gh pr view 7  # then gh pr create", "gh", "pr", "create")
+    bash = lambda cmd: [{"kind": "bash", "command": cmd}]
+    pushed = ready_hook._pushed_branches
+    assert pushed(bash("git -C /repo push -u origin feat-1")) == {"feat-1"}
+    assert pushed(bash("git push origin HEAD:refs/heads/feat-2")) == {"feat-2"}
+    assert pushed(bash("gh pr create --head 'feat-3' --fill")) == {"feat-3"}
+    assert pushed(bash("gh pr create --head=feat-4 --fill")) == {"feat-4"}
+    assert pushed(bash("echo 'git push origin feat-5'")) == set()
+    assert pushed(bash("git push")) == set()
 
 
 RULE = "A changed file outside src/ is a fit gap."

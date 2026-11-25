@@ -82,8 +82,16 @@ def _git(args, cwd):
     return p.stdout if p.returncode == 0 else None
 
 
-_PUSH_RE = re.compile(r"\bgit\s+push\b([^;&|\n]*)")
-_HEAD_FLAG_RE = re.compile(r"\bgh\s+pr\s+create\b[^;&|\n]*?--head[ =](\S+)")
+def _calls(cmd, head, *subs):
+    """The argument tokens of each real `head sub ...` call in a shell command.
+    Text that only mentions the command (a quoted string, a heredoc body, a
+    search pattern, a comment) isn't a call."""
+    return [rest for h, rest in pg.parse_heads(cmd or "")
+            if h == head and pg._sub_tokens(h, rest, len(subs)) == list(subs)]
+
+
+def _opened_pr(it):
+    return it["kind"] == "bash" and bool(_calls(it["command"], "gh", "pr", "create"))
 
 
 def _pushed_branches(items):
@@ -93,13 +101,28 @@ def _pushed_branches(items):
     for it in items:
         if it["kind"] != "bash":
             continue
-        for args in _PUSH_RE.findall(it["command"]):
-            toks = [t for t in args.split() if not t.startswith("-")]
+        for rest in _calls(it["command"], "git", "push"):
+            toks = [t for t in rest[rest.index("push") + 1:] if not t.startswith("-")]
             if len(toks) >= 2:
-                out.add(toks[-1].split(":")[-1].replace("refs/heads/", ""))
-        out |= set(_HEAD_FLAG_RE.findall(it["command"]))
+                out.add(toks[-1].strip("'\"").split(":")[-1].replace("refs/heads/", ""))
+        for rest in _calls(it["command"], "gh", "pr", "create"):
+            for i, t in enumerate(rest):
+                if t == "--head" and i + 1 < len(rest):
+                    out.add(rest[i + 1].strip("'\""))
+                elif t.startswith("--head="):
+                    out.add(t[len("--head="):].strip("'\""))
     out.discard("")
     return out
+
+
+def _owns(branch, opened, pushed, parsed):
+    """The session's own record shows work on the checkout's branch PR: it opened
+    it, pushed its head branch, or edited one of its files."""
+    if branch["url"] in opened or (branch.get("headRefName") or None) in pushed:
+        return True
+    files = [str(f.get("path")) for f in branch.get("files") or []
+             if isinstance(f, dict) and f.get("path")]
+    return bool(rc.pr_checkouts([e["path"] for e in parsed["edits"]], files))
 
 
 def _helper_items(transcript):
@@ -132,16 +155,20 @@ def _pr_info(url):
 
 
 def find_pr(transcript, cwd, parsed):
-    """(url, from_branch, ended, error). Only an open PR is judged.
+    """(url, from_branch, ended, error). Only an open PR is judged, and only one
+    the session's own record shows work on.
 
-    The open PR of the checkout's current branch comes first. Otherwise the
-    candidates are the PRs that `gh pr create` printed, in the main session or
-    in a helper's record, and the PR URLs in the main session's last messages or
-    tool output whose head branch the session or its helpers pushed. Of the open
+    The open PR of the checkout's current branch comes first, when the session or
+    a helper opened it, pushed its head branch, or edited one of its files; a
+    checkout that another session left on its own branch doesn't count. Otherwise
+    the candidates are the PRs that a `gh pr create` call printed, in the main
+    session or in a helper's record, and the PR URLs in the main session's last
+    messages or tool output whose head branch the session or its helpers pushed.
+    A command that only mentions `gh pr create` or `git push` isn't a call. Of the open
     ones, the latest to appear wins. Two or more open ones that appeared at that
     same latest time, or a latest one with no time, is ambiguous: no PR. When no
     candidate is open but some merged or closed, ended is the latest of them."""
-    out, err = _gh(["pr", "view", "--json", "url,state"], cwd)
+    out, err = _gh(["pr", "view", "--json", "url,state,headRefName,files"], cwd)
     if err:
         return None, False, None, err
     branch = {}
@@ -150,15 +177,17 @@ def find_pr(transcript, cwd, parsed):
             branch = json.loads(out)
         except ValueError:
             branch = {}
-        if branch.get("state") in (None, "OPEN") and branch.get("url"):
-            return branch["url"], True, None, None
+        branch = branch if isinstance(branch, dict) else {}
     helper = _helper_items(transcript)
     seen = {}
     for it in parsed["items"] + helper:
-        if it["kind"] == "bash" and "gh pr create" in it["command"]:
+        if _opened_pr(it):
             for u in _PR_URL_RE.findall(it["output"]):
                 seen[u] = max(seen.get(u, 0), it.get("epoch") or 0)
     pushed = _pushed_branches(parsed["items"] + helper)
+    if (branch.get("state") in (None, "OPEN") and branch.get("url")
+            and _owns(branch, seen, pushed, parsed)):
+        return branch["url"], True, None, None
     named = {}
     texts = [(a["text"], rc.to_epoch(a["ts"])) for a in parsed["assistant"][-3:]]
     texts += [(it["output"], it.get("epoch")) for it in parsed["items"] if it["kind"] == "bash"]

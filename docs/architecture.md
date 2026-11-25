@@ -687,14 +687,19 @@ run it, and the two share the claims check's block count, so together they block
 most twice in a turn. The `Stop` hook's timeout is 480 seconds, enough for a judge
 call (240 seconds) and its `gh` reads.
 
-1. **Find the pull request.** Only an open PR is judged.
+1. **Find the pull request.** Only an open PR is judged, and only one the session's
+   own record shows work on.
    - The open PR of the checkout's current branch (`gh pr view` in the hook's `cwd`)
-     comes first.
-   - Otherwise, the candidates are the PRs whose URL `gh pr create` printed, in the
-     main session or in any of its helpers' records, and the PR URLs in the main
+     comes first, when the session or a helper opened it, pushed its head branch, or
+     edited one of its files. A checkout that another session left on its own branch
+     doesn't make that PR this session's.
+   - Otherwise, the candidates are the PRs whose URL a `gh pr create` call printed, in
+     the main session or in any of its helpers' records, and the PR URLs in the main
      session's last three messages or its tool output whose head branch the session
      or a helper pushed (`git push ... <branch>`, the destination of `src:dst`, or
-     `gh pr create --head <branch>`). A PR that's only mentioned isn't a candidate.
+     `gh pr create --head <branch>`). A PR that's only mentioned isn't a candidate,
+     and a command that only mentions `gh pr create` or `git push` (in a string, a
+     heredoc, a search pattern, or a comment) isn't a call.
    - Each candidate's state comes from `gh pr view <url> --json url,state,headRefName`.
      Of the open ones, the latest to appear in the record wins. Two or more open
      ones that appeared at that same latest time, or a latest one with no time, is

@@ -86,6 +86,10 @@ All notable changes to proofgate are documented here. Format follows
   the files that `ready_rules` in `config.json` lists for the PR's `owner/repo` and
   for `*`, and `.proofgate/ready-rules.md` in the PR's checkout. The record lists
   them in `rules_files`.
+- **The ready step judges only the session's own PR.** The PR on the checkout's
+  branch counts when the session or a helper opened it, pushed its head branch, or
+  edited one of its files. A command that only mentions `gh pr create` or `git
+  push` no longer counts as opening or pushing one.
 - **Fix first, write down second.** Each gap now says whether the session can close
   it now (`closable`). Such a gap raises `closable_gap`, which comes before any text
   fix, until the session has been sent back for it once. `pg-ready --previous
