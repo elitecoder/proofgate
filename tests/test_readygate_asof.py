@@ -170,8 +170,8 @@ def test_no_commit_before_the_time_continues_without_pr_data(tmp_path):
         {"oid": SHA20, "committedDate": ts(20), "messageHeadline": "LATER"}]),
         check_runs=GREEN, compare=DIFF)
     r, res, prompt = _go(tmp_path, verdict(evidence=["E1"]), gh)
-    assert res["blockers"] == ["undocumented_gaps"], "only the missing intent blocks"
-    assert [g["kind"] for g in res["gaps"]] == ["fit"]
+    assert res["blockers"] == [], "a missing intent is a note and holds nothing"
+    assert [(g["kind"], g["note"], g["documented"]) for g in res["gaps"]] == [("fit", True, None)]
     f = res["facts"]
     assert f["as_of_status"] == "not_opened"
     assert f["intent_stated"] is False

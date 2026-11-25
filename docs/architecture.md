@@ -598,7 +598,10 @@ record. So the session writes an Intent block before it changes anything (the
   `/var/folders/`, or a `scratch` or `scratchpad` folder), or when a command printed
   it while running tests, while working in such a path, or while reading something
   back. When no block counts, the session has no intent, and the code-made "No
-  stated intent" gap applies with a PR.
+  stated intent" note applies with a PR.
+- A session's block whose Target names another repository than the PR's is other
+  work's intent: it isn't used, and the facts give its target in
+  `intent_other_target`. A block in the PR text is always the PR's.
 - A command reads back when its text holds `gh pr view`, `gh pr diff`, `gh
   issue view`, `gh release view`, `gh api`, or `git show`, `log`, `diff`,
   `cat-file`, or `blame` anywhere, even inside a script it runs, or when every
@@ -623,7 +626,7 @@ record. So the session writes an Intent block before it changes anything (the
   proof, the user check, the claims, and enforcement on those items, the PR
   section, and the facts only, and to name other efforts in `other_work`. Code then
   holds the verdict to it:
-  - Cited proof outside the scope adds a proof gap (`proof_outside_pr`) when no cited
+  - Cited proof outside the scope adds a note (`proof_outside_pr`) when no cited
     proof inside the scope is left. When some is left, code only records
     `proof_partly_outside_pr`.
   - A user check whose evidence is all outside the scope reads as `no`
@@ -653,7 +656,7 @@ record. So the session writes an Intent block before it changes anything (the
     `intent_timing_evidence` gives the block's and the edit's place: `L<n>` for a
     transcript line, `E<n>/L<n>` for a line in the record of the helper launched in
     `E<n>`, or `PR text at <time>`.
-- `after_work` adds a `fit` gap: "The Intent block was written after the work started
+- `after_work` adds a `fit` note: "The Intent block was written after the work started
   (…), so it can't show that the work matches what was asked." Code records
   `late_intent`, and the block reads as `Confirmed: assumed`.
 - `Confirmed: yes` counts only when a person wrote after the block first appeared and
@@ -673,11 +676,15 @@ record. So the session writes an Intent block before it changes anything (the
   the PR section. The judge treats a change beyond the smallest change, anything out
   of scope, or a different target as a fit gap. An assumed intent isn't a gap by
   itself.
-- When a PR is given and no block is found anywhere, code adds a `fit` gap: "No
+- When a PR is given and no block is found anywhere, code adds a `fit` note: "No
   stated intent: the goal, the smallest change, what is out of scope, and the target
-  were not written down." It's a text fix like any undocumented gap, and the text step
-  prints the empty Intent block after the Gaps block. It stops once the gap's id or an
-  Intent block is in the PR text. Without a PR, there's no such gap.
+  were not written down." Without a PR, there's no such note.
+- **Notes.** A note is a gap with `note: true` and `documented: null`. Code lists it
+  for the record, and it holds nothing: it isn't work, and it isn't a gap to write
+  down. Three findings are notes, because each rests on the judge's own reading and
+  the session has nothing to fix or write: no Intent block, an Intent block written
+  after the work started, and proof that cites only other work in the session. A
+  ready verdict prints each as `Note: <id> (<kind>) <text>`.
 
 ### The session's log
 

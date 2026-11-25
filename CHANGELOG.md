@@ -86,6 +86,13 @@ All notable changes to proofgate are documented here. Format follows
   the files that `ready_rules` in `config.json` lists for the PR's `owner/repo` and
   for `*`, and `.proofgate/ready-rules.md` in the PR's checkout. The record lists
   them in `rules_files`.
+- Three findings that rest on the judge's own reading are now notes: no Intent
+  block, an Intent block written after the work started, and proof that cites only
+  other work in the session. A note is listed and holds nothing, because the
+  session has nothing to fix or write. `pg-ready` no longer tells a session to add
+  an Intent block.
+- A session's Intent block that names another repository isn't read as this PR's
+  intent (`intent_other_target` in the facts).
 - Proof that cites other work in the session beside this PR's own evidence no
   longer adds a gap. The gap stays for proof that rests only on other work.
 - The ready step starts each turn's block count at zero when the claims check is

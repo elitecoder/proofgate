@@ -172,23 +172,24 @@ def test_prompt_intent_sentences():
 
 # --- the code-made gap ------------------------------------------------------------
 
-def test_pr_without_any_block_gets_the_intent_gap(tmp_path):
+def test_pr_without_any_block_gets_a_note_that_holds_nothing(tmp_path):
     gh = fake_gh(tmp_path, pr_json([check_run("unit")], body="Adds export."))
     r, res, _ = _run(tmp_path, ["--pr", PR], gh=gh)
-    assert r.returncode == 1
-    assert res["blockers"] == ["undocumented_gaps"] and res["text_only"] is True
+    assert r.returncode == 0 and res["status"] == "ready"
+    assert res["blockers"] == [] and res["text_only"] is False
     [g] = res["gaps"]
+    gid = rc.gapslib.gap_id(PR, rc.NO_INTENT_TEXT)
     assert g == {"text": rc.NO_INTENT_TEXT, "kind": "fit", "defeats_claim": False,
-                 "documented": False,
+                 "documented": None, "note": True,
                  "revisit_when": "before the next change to this pull request",
-                 "source": "code", "id": rc.gapslib.gap_id(PR, rc.NO_INTENT_TEXT)}
+                 "source": "code", "id": gid}
     assert rc.NO_INTENT_TEXT == ("No stated intent: the goal, the smallest change, what "
                                  "is out of scope, and the target were not written down.")
     assert "no_stated_intent" in [o["rule"] for o in res["overrides"]]
     out = r.stdout
-    assert out.index(res["gaps_block"]) < out.index(intentlib.TEMPLATE)
-    assert "Then add this Intent block to the pull request text and fill it in:" in out
-    assert intentlib.TEMPLATE in res["next_step"]["action"]
+    assert "Note: %s (fit) %s" % (gid, rc.NO_INTENT_TEXT) in out.splitlines()
+    assert "Gap (written down): %s" % gid not in out
+    assert intentlib.TEMPLATE not in out and "Intent block" not in out
 
 
 def test_intent_gap_stops_once_the_id_is_in_the_pr(tmp_path):

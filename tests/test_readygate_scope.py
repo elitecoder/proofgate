@@ -53,7 +53,8 @@ def test_proof_from_other_work_is_not_proof_for_the_pr(tmp_path):
     _, res, _ = _go(tmp_path, verdict(evidence=["E2"]))
     text = ("Proof is rated L3, but cited E2 is other work in the session, not this "
             "pull request's.")
-    assert text in [g["text"] for g in res["gaps"]]
+    [g] = [g for g in res["gaps"] if g["text"] == text]
+    assert g["note"] is True and g["documented"] is None, "listed for the record, holds nothing"
     assert "proof_outside_pr" in [o["rule"] for o in res["overrides"]]
 
 

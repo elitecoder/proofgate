@@ -94,6 +94,6 @@ def test_gh_failure_never_lets_ready_through(tmp_path):
                   tmp_path / "data", gh)
     assert r.returncode == 1
     res = json.loads(out.read_text())
-    assert res["blockers"] == ["undocumented_gaps", "mechanical"]
-    assert "gh pr view" in res["also_open"][0]
+    assert res["blockers"] == ["mechanical"]
+    assert "gh pr view" in res["next_step"]["action"]
     assert res["facts"]["intent_stated"] is False

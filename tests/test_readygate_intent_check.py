@@ -81,11 +81,30 @@ def test_a_block_after_the_first_edit_is_late_and_not_confirmed(tmp_path):
             "/repo/src/export.py at L2, block at L4), so it can't show that the work "
             "matches what was asked.")
     [g] = [g for g in res["gaps"] if g["text"] == text]
-    assert (g["kind"], g["documented"], g["source"]) == ("fit", False, "code")
+    assert (g["kind"], g["documented"], g["note"], g["source"]) == ("fit", None, True, "code")
     assert "late_intent" in [o["rule"] for o in res["overrides"]]
-    assert res["blockers"] == ["undocumented_gaps"]
+    assert res["blockers"] == [] and res["status"] == "ready"
     assert ("Intent: written after the work started; confirmed: assumed (the block was "
             "written after the work started).") in r.stdout.splitlines()
+
+
+def test_a_session_block_for_another_repository_is_not_this_prs_intent(tmp_path):
+    pr = pr_json([check_run("unit")], body="Adds export.")
+    other = block(target="example/linter into main")
+    _, res = _go(tmp_path, [("text", other, 1), ("edit", "/repo/src/export.py", 2), RUN], pr=pr)
+    f = res["facts"]
+    assert f["intent_stated"] is False and f["intent_other_target"] == "example/linter into main"
+    assert f["intent"]["goal"] == "" and f["intent_timing"] == "none"
+    assert [g["text"] for g in res["gaps"]] == [rc.NO_INTENT_TEXT] and res["blockers"] == []
+    for target in ("example/app into main", "app into main",
+                   "https://github.com/example/app into main", "Example/App into release"):
+        _, res = _go(tmp_path, [("text", block(target=target), 1),
+                                ("edit", "/repo/src/export.py", 2), RUN], pr=pr)
+        assert res["facts"]["intent_stated"] is True, target
+        assert res["facts"]["intent_other_target"] is None
+    assert rc.intent_targets({"target": "team/app into main"}, PR) is True
+    assert rc.intent_targets({"target": ""}, PR) is True
+    assert rc.intent_targets({"target": "app-tools into main"}, PR) is False
 
 
 def test_no_edit_is_no_work_seen_and_no_block_is_none(tmp_path):

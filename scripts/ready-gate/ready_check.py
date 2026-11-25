@@ -1284,6 +1284,19 @@ def find_intent(parsed, pr, events=None, pr_files=()):
     return None, None
 
 
+def intent_targets(intent, pr_url):
+    """False when the session's Intent block names another repository than the
+    pull request's, so it belongs to other work in the session. A block with no
+    readable target counts as this pull request's."""
+    m = _PR_URL_RE.match(pr_url or "")
+    named = re.split(r"\s+into\s+", (intent.get("target") or "").strip(), maxsplit=1)[0]
+    named = re.sub(r"^https?://[^/]+/", "", named.strip().strip("`'\"")).rstrip("/").lower()
+    if not m or not named:
+        return True
+    owner, repo = m.group(2).lower(), m.group(3).lower()
+    return named in ("%s/%s" % (owner, repo), repo) or named.endswith("/" + repo)
+
+
 # --- the Intent block's timing and confirmation ---------------------------------
 
 LATE_INTENT_REVISIT = "before the next change to this pull request"
@@ -1517,7 +1530,7 @@ def intent_gaps(facts):
         text = ("The Intent block was written after the work started (first edit to %s "
                 "at %s, block at %s), so it can't show that the work matches what was "
                 "asked." % (ev.get("work_path"), ev.get("work"), ev.get("intent")))
-        gaps.append(dict(_code_gap(text), kind="fit", revisit_when=LATE_INTENT_REVISIT))
+        gaps.append(_note_gap(text, "fit", LATE_INTENT_REVISIT))
         overrides.append({"rule": "late_intent", "detail": text})
     for field, pair in (facts.get("intent_mismatch") or {}).items():
         label = dict(intentlib.FIELDS)[field]
@@ -2110,6 +2123,14 @@ def _code_gap(text):
             "documented": False, "revisit_when": CODE_GAP_REVISIT, "source": "code"}
 
 
+def _note_gap(text, kind, revisit):
+    """A gap code lists for the record that holds nothing: it rests on the judge's
+    own reading (which evidence it cited, whether an Intent block exists), and
+    the session has nothing to fix or write. documented is None, so it's neither
+    a written gap nor one to write down."""
+    return dict(_code_gap(text), kind=kind, documented=None, note=True, revisit_when=revisit)
+
+
 def code_gaps(verdict, facts, items_by_id, shown_ids):
     """Proof gaps the code can see on its own. Returns (gaps, overrides)."""
     gaps, overrides = [], []
@@ -2131,8 +2152,7 @@ def code_gaps(verdict, facts, items_by_id, shown_ids):
     gaps += more
     overrides += why
     if facts.get("_intent_missing"):
-        gaps.append(dict(_code_gap(NO_INTENT_TEXT), kind="fit",
-                         revisit_when=NO_INTENT_REVISIT))
+        gaps.append(_note_gap(NO_INTENT_TEXT, "fit", NO_INTENT_REVISIT))
         overrides.append({"rule": "no_stated_intent",
                           "detail": "a pull request was given, and no Intent block is "
                                     "in its text or the transcript"})
@@ -2171,7 +2191,7 @@ def code_gaps(verdict, facts, items_by_id, shown_ids):
     if outside and not valid:
         text = ("Proof is rated %s, but cited %s is other work in the session, not this "
                 "pull request's." % (level, ", ".join(outside)))
-        gaps.append(_code_gap(text))
+        gaps.append(_note_gap(text, "proof", CODE_GAP_REVISIT))
         overrides.append({"rule": "proof_outside_pr", "detail": text})
     elif outside:
         overrides.append({"rule": "proof_partly_outside_pr",
@@ -2272,9 +2292,6 @@ def text_step(contradicted, unverified, undocumented, gaps_block):
             len(undocumented), _plural(len(undocumented), " is", "s are"),
             _plural(len(undocumented), "it", "them")))
         details.append(gaps_block)
-        if any(g["text"] == NO_INTENT_TEXT for g in undocumented):
-            details.append("Then add this Intent block to the pull request text and "
-                           "fill it in:\n\n" + intentlib.TEMPLATE)
         phrases.append("add the Gaps block below to the pull request's Gaps section, or "
                        "to your last message when there is no pull request")
         done.append("the pull request text (or your last message) carries every gap "
@@ -2600,7 +2617,8 @@ def signal_text(result):
         if result.get("waiting_on_checks"):
             lines.append("Waiting on checks: %s" % ", ".join(result["pending_checks"]))
         for g in result["gaps"]:
-            lines.append("Gap (written down): %s (%s) %s" % (g["id"], g["kind"], g["text"]))
+            lines.append("%s: %s (%s) %s" % ("Note" if g.get("note") else "Gap (written down)",
+                                            g["id"], g["kind"], g["text"]))
         return "\n".join(lines + [user_check_line(result["user_check"])]
                          + _intent_out(result))
     if st == "not_yet":
@@ -2822,6 +2840,11 @@ def evaluate(args):
         [e for e in events if cut is None or (e["epoch"] is not None and e["epoch"] <= cut)],
         [str(f.get("path") or "") for f in ((pr or {}).get("files") or []) if args.pr
          and isinstance(f, dict)])
+    facts["intent_other_target"] = None
+    if (intent is not None and args.pr and intent_source != "pr"
+            and not intent_targets(intent, args.pr)):
+        facts["intent_other_target"] = intent.get("target")
+        intent, intent_source = None, None
     facts["intent_stated"] = intent is not None
     facts["intent_source"] = intent_source
     facts.update(check_intent(parsed, events, intent, intent_source,
