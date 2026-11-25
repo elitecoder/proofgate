@@ -697,7 +697,7 @@ one session, and `--json` prints the lines whole. Writing the log never stops a 
 | `told` | What the session was told, word for word; null when it was told nothing |
 | `judged` | True when the line carries a new verdict |
 | `gaps`, `pending_checks`, `rules_files`, `judge_seconds`, `user_check_match` | On a new verdict: each gap, the checks still running, the rules files read, how long the judge took, and whether the testing matched what a user expects |
-| `since_last` | On a new verdict after an earlier one on the same PR: the ids of the gaps that `closed`, are `still_open`, and are `new`, matched as across runs |
+| `since_last` | On a new verdict after an earlier one on the same PR: the ids of the gaps that `closed`, are `still_open`, and are `new`, matched as across runs but whatever kind each verdict gave them |
 | `person_since_last` | The last 5 prompts the person typed since the log's last line, each with its time and its first 400 characters |
 | `last_status`, `last_summary`, `last_time` | On `merged` and `closed`: the last verdict before the PR ended |
 

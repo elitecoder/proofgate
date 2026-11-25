@@ -828,13 +828,20 @@ def _prompts_since(transcript, since):
     return rows[-LOG_PROMPTS:]
 
 
+def _same_for_log(a, b):
+    """The same gap across two verdicts, whatever kind each verdict gave it: a
+    review finding that the session wrote down comes back as a leftover."""
+    return rc._same_gap(dict(a, kind=""), dict(b, kind=""))
+
+
 def gap_changes(before, now):
     """Which gaps closed, stayed open, or are new since the last verdict, by id.
-    Two gaps are the same as in rc._same_gap."""
+    Two gaps are the same as in rc._same_gap, with the kind left out."""
     return {"closed": [b.get("id") for b in before
-                       if not any(rc._same_gap(b, n) for n in now)],
-            "still_open": [n.get("id") for n in now if any(rc._same_gap(n, b) for b in before)],
-            "new": [n.get("id") for n in now if not any(rc._same_gap(n, b) for b in before)]}
+                       if not any(_same_for_log(b, n) for n in now)],
+            "still_open": [n.get("id") for n in now
+                           if any(_same_for_log(n, b) for b in before)],
+            "new": [n.get("id") for n in now if not any(_same_for_log(n, b) for b in before)]}
 
 
 def log_event(dd, rec, event, trigger, told=None, judged=False, **extra):

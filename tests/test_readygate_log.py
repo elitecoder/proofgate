@@ -159,3 +159,7 @@ def test_pg_ready_prints_the_log(tmp_path):
         [{"id": "b", "kind": "proof", "text": "export has not run against a real table"},
          {"id": "c", "kind": "fit", "text": "a slow import"}]) == {
             "closed": [], "still_open": ["b"], "new": ["c"]}
+    assert ready_hook.gap_changes(
+        [{"id": "a", "kind": "review", "text": "two tests compare two fixed commits and can never fail"}],
+        [{"id": "b", "kind": "leftover", "text": "Two tests now compare two fixed commits and can no longer fail."}]) == {
+            "closed": [], "still_open": ["b"], "new": []}, "the same gap under another kind"
