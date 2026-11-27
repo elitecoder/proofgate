@@ -60,8 +60,8 @@ EARLY_WAIT_S = 300
 LOG_SCHEMA = 1
 LOG_PROMPTS = 5
 LOG_PROMPT_CHARS = 400
-AGENT_WORK = {"defeating_gap", "closable_gap", "contradicted_claim", "unverified_claim",
-              "undocumented_gaps", "mechanical", "judge"}
+AGENT_WORK = {"defeating_gap", "closable_gap", "contradicted_claim", "undocumented_gaps",
+              "mechanical", "judge"}
 STATUS_WORDS = {"ready": "Ready", "not_yet": "Not ready", "needs_you": "Needs you",
                 "error": "Error", "running": "Judging", "merged": "Merged",
                 "closed": "Closed"}
@@ -656,7 +656,8 @@ def verdict(rec, job, state):
                       "documented": g.get("documented"),
                       "defeats": g.get("defeats_claim") is True
                       and g.get("decision", "none") == "none",
-                      "closable": g.get("closable", "not_now")}
+                      "closable": g.get("closable", "not_now"),
+                      "note": g.get("note") is True}
                      for g in result.get("gaps") or []],
                error=result.get("error"), pr_title=state["title"],
                pending_checks=result.get("pending_checks") or [],

@@ -180,7 +180,7 @@ def test_pr_without_any_block_gets_a_note_that_holds_nothing(tmp_path):
     [g] = res["gaps"]
     gid = rc.gapslib.gap_id(PR, rc.NO_INTENT_TEXT)
     assert g == {"text": rc.NO_INTENT_TEXT, "kind": "fit", "defeats_claim": False,
-                 "documented": None, "note": True,
+                 "weight": "note", "documented": None, "note": True,
                  "revisit_when": "before the next change to this pull request",
                  "source": "code", "id": gid}
     assert rc.NO_INTENT_TEXT == ("No stated intent: the goal, the smallest change, what "

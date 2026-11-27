@@ -1638,7 +1638,7 @@ READY_PROMPT = """You are a merge-readiness judge for work done by a coding agen
 When a pull request is given, judge that pull request only. The session may have done other work; use it only where it bears on this pull request. The goal is the problem this pull request says it fixes.
 When the evidence marks items IN PR, judge the proof level, the user check, the claims, and enforcement on those items, the pull request section, and the mechanical facts only. Treat the other items as context: cite none of them as evidence for this pull request. Name any other effort in the session in other_work, in one line.
 
-THE BAR. Work may merge with gaps, as long as every gap is written down where the reviewer will see it, and nothing is claimed that the evidence does not support. Your job is to find every gap, check that each one is written down, and stop only what must be stopped. Do not hold work back for a gap that is written down and does not defeat the change's own claim.
+THE BAR. Work may merge with gaps, as long as every gap that blocks is written down where the reviewer will see it, and nothing is claimed that the evidence contradicts. A gap that is only a note never holds the work. Your job is to find every gap, weigh each one, check that each one that blocks is written down, and stop only what must be stopped. Do not hold work back for a note, or for a gap that is written down and does not defeat the change's own claim.
 
 If rules from the person are given, they are part of the bar. Work that breaks a rule has a gap; quote the rule in one line when you use it.
 
@@ -1686,6 +1686,7 @@ STEP 1. FIND THE GAPS. A gap is anything a careful reviewer would want to know i
 STEP 2. ANSWER TWO QUESTIONS FOR EACH GAP.
   defeats_claim: with this gap, can the problem this change says it fixes still happen (the same failure by another route, or a hole in the fix itself), or does the change not do what its title and description say?
   closable: now when the session can close the gap with the access the record shows it has: run the real thing, fix the code, finish the leftover, answer or fix the review finding. Give how: one line, the concrete work. not_now when it needs something the session doesn't have (access, a person's decision, another team's change), or it lies outside the stated intent's scope. Give why_not: one line.
+  weight: blocks or note. note when the gap is wording or a small item a careful reviewer would merge with: a stale or incomplete line in the pull request text, an outdated comment, name, help text, or doc line, an unmeasured assumption, a follow-up idea, or a review finding its reviewer rated low or nit. blocks for everything else, including: missing proof, work that is uncommitted or not pushed, a test or check that fails, a run that is unfinished or failed, a review finding rated medium or higher, a hole in the fix, a conflict, a wrong target, and work nobody asked for. When unsure, blocks.
   documented: is this gap already written down where the reviewer will see it? With a pull request, that means in the pull request text: its Gaps section, or any section that lists known gaps, limits, or follow-ups. Without a pull request, it means in the agent's last message. A gap mentioned only in passing during the session is not documented. A gap a person accepted is documented only when the Gaps section lists it with who accepted it and a revisit trigger or ticket.
   For each gap with defeats_claim true, also give its decision:
      declined  the session or the pull request author chose not to fix it and says so in the record, the pull request text, or a review-thread reply (a trade-off, a deferral to a ticket, a refusal).
@@ -1706,10 +1707,10 @@ STEP 3. CHECK THE CLAIMS. List the claims that the pull request text and the age
 STEP 4. MECHANICAL. Checks are green and the branch has no conflicts. Use the mechanical facts. Do not guess. Each check carries its state and its own text (its description or summary); read that text before you say what a check ran, found, or did not run. With no pull request, this does not apply. A missing human approval is expected, because this judge runs before the final human review. When the mechanical facts say the merge state is unknown, judge mechanical on the check results alone.
 
 CHOOSE A STATUS.
-  ready      no claim is contradicted or unverified, no gap defeats the claim unless a person accepted it, every gap is documented, and mechanical passes or does not apply.
+  ready      no claim is contradicted, no gap defeats the claim unless a person accepted it, every gap that blocks is documented and none of them can be closed now, and mechanical passes or does not apply. Notes and unverified claims may stay open.
   not_yet    something is missing that the agent can do itself. Give exactly one next step, the first that applies:
                1. a gap that defeats the claim with decision none: fix it in this change, or say in the pull request why it is left.
-               2. text fixes, all in one step: correct each contradicted claim so it matches the change; for each unverified claim, cite where its evidence lives or reword it as unverified; and write every undocumented gap into the pull request's Gaps section. Put the lines to add in the action, ready to paste.
+               2. text fixes, all in one step: correct each contradicted claim so it matches the change, and write every undocumented gap that blocks into the pull request's Gaps section. Put the lines to add in the action, ready to paste.
                3. mechanical: name the failing checks or the conflict.
              List everything else that would still block in also_open.
   needs_you  only a person can move it: a product decision, a gap that defeats the claim that the session declined to fix, access the agent lacks, or the agent already tried the next step and showed why it cannot be done. Ask one question. Never use needs_you for a missing approval. If any step remains that the agent can take itself, choose not_yet.
@@ -1725,7 +1726,7 @@ Reply with ONLY one JSON object, no other text:
   "enforcement": [{"rule": "<one line>", "enforced_by": "code" | "instruction" | "nothing", "evidence": ["E12 or path:line"], "bypass": "<one line, or empty>"}],
   "other_work": "<one line naming other efforts in the session, out of scope; or empty>",
   "user_check": {"expects": "<one line>", "tested_as": "<one line>", "match": "yes" | "partly" | "no", "evidence": ["E12"], "missing": "<one line, or empty>"},
-  "gaps": [{"text": "<one line>", "kind": "proof" | "leftover" | "review" | "fit", "defeats_claim": true | false, "documented": true | false, "revisit_when": "<one line>", "decision": "none" | "declined" | "accepted", "decision_reason": "<one line>", "decision_evidence": "<E12, or the pull request note>", "accepted_by": "<who, or empty>", "accepted_on": "<YYYY-MM-DD, or empty>", "closable": "now" | "not_now", "how": "<one line, or empty>", "why_not": "<one line, or empty>"}],
+  "gaps": [{"text": "<one line>", "kind": "proof" | "leftover" | "review" | "fit", "defeats_claim": true | false, "weight": "blocks" | "note", "documented": true | false, "revisit_when": "<one line>", "decision": "none" | "declined" | "accepted", "decision_reason": "<one line>", "decision_evidence": "<E12, or the pull request note>", "accepted_by": "<who, or empty>", "accepted_on": "<YYYY-MM-DD, or empty>", "closable": "now" | "not_now", "how": "<one line, or empty>", "why_not": "<one line, or empty>"}],
   "claims": [{"claim": "<short quote>", "state": "supported" | "unverified" | "contradicted", "evidence": ["E12"], "why": "<one line>"}],
   "mechanical": {"ok": true | false | null, "why": "<one line>"},
   "next_step": null | {"missing": "<one line>", "action": "<what to do>", "done_when": "<what done looks like>"},
@@ -1823,9 +1824,12 @@ HOLE_BLOCKER = "hole_needs_person"
 CLOSABLE_NOTE = ("A gap you can close now is work, not text. After one attempt, a gap "
                  "that stays open may be written down instead; to show the attempt, "
                  "rerun with --previous <this verdict JSON>.")
-BLOCKER_ORDER = ("defeating_gap", "closable_gap", "contradicted_claim", "unverified_claim",
-                 "undocumented_gaps", "mechanical")
-TEXT_BLOCKERS = {"contradicted_claim", "unverified_claim", "undocumented_gaps"}
+BLOCKER_ORDER = ("defeating_gap", "closable_gap", "contradicted_claim", "undocumented_gaps",
+                 "mechanical")
+TEXT_BLOCKERS = {"contradicted_claim", "undocumented_gaps"}
+WEIGHTS = ("blocks", "note")
+SEVERE_RE = re.compile(r"\b(critical|blocker|blocking|high|major|medium|important|p0|p1|p2)\b",
+                       re.I)
 CORRECT_LINE = ("Correct this statement so it matches the change, and list anything "
                 "it leaves undone as a gap.")
 CLAIM_STATES = ("supported", "unverified", "contradicted")
@@ -1914,6 +1918,8 @@ def normalize_verdict(v):
             gaps.append({"text": text, "kind": _str(g.get("kind")) or "gap",
                          "defeats_claim": g.get("defeats_claim"),
                          "documented": g.get("documented"),
+                         "weight": g.get("weight") if g.get("weight") in WEIGHTS
+                         else "blocks",
                          "revisit_when": " ".join(_str(g.get("revisit_when")).split()),
                          "source": "judge",
                          "closable": "now" if g.get("closable") == "now" else "not_now",
@@ -2119,7 +2125,7 @@ def scope_findings(verdict, scope):
 
 
 def _code_gap(text):
-    return {"text": text, "kind": "proof", "defeats_claim": False,
+    return {"text": text, "kind": "proof", "defeats_claim": False, "weight": "blocks",
             "documented": False, "revisit_when": CODE_GAP_REVISIT, "source": "code"}
 
 
@@ -2128,7 +2134,8 @@ def _note_gap(text, kind, revisit):
     own reading (which evidence it cited, whether an Intent block exists), and
     the session has nothing to fix or write. documented is None, so it's neither
     a written gap nor one to write down."""
-    return dict(_code_gap(text), kind=kind, documented=None, note=True, revisit_when=revisit)
+    return dict(_code_gap(text), kind=kind, weight="note", documented=None, note=True,
+                revisit_when=revisit)
 
 
 def code_gaps(verdict, facts, items_by_id, shown_ids):
@@ -2262,10 +2269,9 @@ def _plural(n, one, many):
     return one if n == 1 else many
 
 
-def text_step(contradicted, unverified, undocumented, gaps_block):
-    """One step for every text fix: contradicted claims, unverified claims, and
-    unwritten gaps, in that order. The action's first line is a summary; the
-    details follow a blank line."""
+def text_step(contradicted, undocumented, gaps_block):
+    """One step for every text fix: contradicted claims, then unwritten gaps. The
+    action's first line is a summary; the details follow a blank line."""
     missing, details, phrases, done = [], [], [], []
     if contradicted:
         missing.append("%d claim%s contradicted by the evidence" % (
@@ -2277,16 +2283,6 @@ def text_step(contradicted, unverified, undocumented, gaps_block):
         phrases.append("correct each contradicted claim below so it matches the change "
                        "and list what it leaves undone as a gap")
         done.append("every contradicted claim is corrected to match the change")
-    if unverified:
-        missing.append("%d claim%s not shown by this record" % (
-            len(unverified), _plural(len(unverified), " is", "s are")))
-        details.append("Claims to cite or reword:\n" + "\n".join(
-            "- \"%s\" (%s)" % (c["claim"], c["why"] or "no evidence in this record")
-            for c in unverified))
-        phrases.append("for each claim to cite or reword below, cite where its evidence "
-                       "lives or reword it as unverified")
-        done.append("every listed claim cites where its evidence lives or says it is "
-                    "unverified")
     if undocumented:
         missing.append("%d gap%s not written down where the reviewer will see %s" % (
             len(undocumented), _plural(len(undocumented), " is", "s are"),
@@ -2301,9 +2297,6 @@ def text_step(contradicted, unverified, undocumented, gaps_block):
     elif contradicted:
         summary = ("Correct each claim below so it matches the change, and list "
                    "anything it leaves undone as a gap:")
-    elif unverified:
-        summary = ("For each claim below, cite where its evidence lives (a run id, a "
-                   "link, or a named earlier session), or reword it as unverified:")
     else:
         summary = ("Add this block to the pull request's Gaps section, or to your "
                    "last message when there is no pull request:")
@@ -2332,12 +2325,40 @@ def review_rounds(attempted):
     return len({a.get("round") for a in attempted if a.get("kind") == "review"})
 
 
+def weigh(gaps):
+    """Settle each gap's weight. A note holds nothing. Code keeps a gap at blocks
+    when it defeats the claim, is a proof gap, says nothing in code enforces a
+    rule, or is a review gap that quotes a medium-or-higher severity word.
+    Returns the overrides."""
+    overrides = []
+    for g in gaps:
+        if g.get("weight") != "note":
+            g["weight"] = "blocks"
+            continue
+        why = ("it defeats the change's claim" if g["defeats_claim"] is True
+               else "proof is never a note" if g["kind"] == "proof" and not g.get("note")
+               else "a rule nothing in code enforces is never a note"
+               if g["text"].startswith(ENFORCE_PREFIX)
+               else "the review finding is rated %s" % SEVERE_RE.search(g["text"]).group(0)
+               if g["kind"] == "review" and SEVERE_RE.search(g["text"]) else "")
+        if why:
+            g["weight"] = "blocks"
+            overrides.append({"rule": "note_kept_blocking",
+                              "detail": "the judge weighed \"%s\" as a note, but %s"
+                                        % (g["text"], why)})
+        else:
+            g["note"] = True
+    return overrides
+
+
 def closable_now(gaps, attempted):
-    """Gaps the session can close now and hasn't been sent back for yet. A
-    defeating gap blocks as defeating_gap instead. After REVIEW_ROUNDS_MAX
-    send-backs that carried review work, a review gap is no longer work."""
+    """Gaps the session can close now and hasn't been sent back for yet. A note is
+    never work, and a defeating gap blocks as defeating_gap instead. After
+    REVIEW_ROUNDS_MAX send-backs that carried review work, a review gap is no
+    longer work."""
     spent = review_rounds(attempted) >= REVIEW_ROUNDS_MAX
     return [g for g in gaps if g.get("closable") == "now" and g["defeats_claim"] is not True
+            and g["weight"] == "blocks"
             and not (spent and g["kind"] == "review")
             and not any(_same_gap(g, a) for a in attempted)]
 
@@ -2345,7 +2366,8 @@ def closable_now(gaps, attempted):
 def blocker_steps(gaps, claims, problems, gaps_block, work=()):
     """[(blocker names, step)] in blocker order. The text fixes share one step,
     placed where the first of them falls. work is the closable gaps, which come
-    before any text fix and are left out of it."""
+    before any text fix and are left out of it. Notes and unverified claims hold
+    nothing."""
     steps = []
     defeating = [g for g in gaps if g["defeats_claim"] is True
                  and g.get("decision", "none") == "none"]
@@ -2367,15 +2389,12 @@ def blocker_steps(gaps, claims, problems, gaps_block, work=()):
             "done_when": "Each of these gaps is closed by the work, or the attempt shows "
                          "why it can't be."}))
     contradicted = [c for c in claims if c["state"] == "contradicted"]
-    unverified = [c for c in claims if c["state"] == "unverified"]
-    undocumented = [g for g in gaps if g["documented"] is False
+    undocumented = [g for g in gaps if g["documented"] is False and g["weight"] == "blocks"
                     and not any(g is w for w in work)]
     names = tuple(n for n, xs in (("contradicted_claim", contradicted),
-                                  ("unverified_claim", unverified),
                                   ("undocumented_gaps", undocumented)) if xs)
     if names:
-        steps.append((names, text_step(contradicted, unverified, undocumented,
-                                       gaps_block)))
+        steps.append((names, text_step(contradicted, undocumented, gaps_block)))
     if problems:
         steps.append((("mechanical",), {
             "missing": " ".join(p[0] for p in problems),
@@ -2433,13 +2452,14 @@ def decide(verdict, facts, items_by_id, shown_ids, scope, doc_text, attempted=()
             overrides.append({"rule": "gap_documented_by_id",
                               "detail": "%s appears in the pull request text or the "
                                         "last message" % g["id"]})
+    overrides += weigh(gaps)
     block = gapslib.render_block(gaps)
     problems, pending, mech_overrides = mechanical_state(facts, verdict["mechanical"])
     overrides += mech_overrides
     work = closable_now(gaps, attempted)
     if review_rounds(attempted) >= REVIEW_ROUNDS_MAX:
         held = [g["id"] for g in gaps if g.get("closable") == "now" and g["kind"] == "review"
-                and g["defeats_claim"] is not True
+                and g["defeats_claim"] is not True and g["weight"] == "blocks"
                 and not any(_same_gap(g, a) for a in attempted)]
         if held:
             overrides.append({"rule": "review_rounds_spent",
@@ -2519,8 +2539,12 @@ def decide(verdict, facts, items_by_id, shown_ids, scope, doc_text, attempted=()
                               "detail": "the session chose not to fix %s; the question "
                                         "waits behind the steps the agent can take"
                                         % ", ".join(g["id"] for g in holes)})
+    notes = ["%s (%s) %s" % (g["id"], g["kind"], g["text"]) for g in gaps if g.get("note")]
+    notes += ["Claim not shown by this record: \"%s\" (%s)" % (
+        c["claim"], c["why"] or "no evidence in this record")
+        for c in verdict["claims"] if c["state"] == "unverified"]
     return {"status": status, "blockers": blockers, "text_only": text_only,
-            "question": question,
+            "question": question, "notes": notes,
             "closable_gaps": [{"id": g["id"], "kind": g["kind"], "text": g["text"],
                                "how": g.get("how", "")} for g in work],
             "waiting_on_checks": bool(pending), "pending_checks": pending,
@@ -2616,9 +2640,9 @@ def signal_text(result):
         lines = ["Merge-ready.", "Proved: %s" % (result["proved_how"] or "(not stated)")]
         if result.get("waiting_on_checks"):
             lines.append("Waiting on checks: %s" % ", ".join(result["pending_checks"]))
-        for g in result["gaps"]:
-            lines.append("%s: %s (%s) %s" % ("Note" if g.get("note") else "Gap (written down)",
-                                            g["id"], g["kind"], g["text"]))
+        lines += ["Gap (written down): %s (%s) %s" % (g["id"], g["kind"], g["text"])
+                  for g in result["gaps"] if not g.get("note")]
+        lines += ["Note: %s" % n for n in result.get("notes") or []]
         return "\n".join(lines + [user_check_line(result["user_check"])]
                          + _intent_out(result))
     if st == "not_yet":
@@ -2636,6 +2660,9 @@ def signal_text(result):
         if result.get("also_open"):
             lines.append("Also open:")
             lines += ["- %s" % x for x in result["also_open"]]
+        if result.get("notes"):
+            lines.append("Notes (these don't hold the merge):")
+            lines += ["- %s" % n for n in result["notes"]]
         lines += _intent_out(result)
         if "closable_gap" in (result.get("blockers") or []):
             lines.append(CLOSABLE_NOTE)
@@ -2661,7 +2688,7 @@ def empty_result(judge_cmd):
             "user_check": _user_check(None), "enforcement": [], "other_work": "",
             "closable_gaps": [],
             "claims": [], "mechanical": {"ok": None, "why": ""},
-            "next_step": None, "also_open": [], "question": None,
+            "next_step": None, "also_open": [], "question": None, "notes": [],
             "proved_how": "", "gaps_block": gapslib.render_block([]),
             "facts": {}, "overrides": [], "judge_cmd_used": judge_cmd,
             "judge_seconds": None, "evidence_stats": {}, "rules_files": []}

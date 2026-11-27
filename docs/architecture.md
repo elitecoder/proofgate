@@ -384,12 +384,24 @@ reports findings:
 - `proof` (level, cited evidence), `mechanical`, `kind`, `goal`, and a suggested
   status, next step, or question.
 
+**Small items are notes.** For each gap, the judge gives a `weight`: `note` for
+wording or a small item a careful reviewer would merge with (a stale line in the PR
+text, an outdated comment, name, help text, or doc line, an unmeasured assumption, a
+follow-up idea, or a review finding rated low or nit), and `blocks` for everything
+else. A missing or unknown weight reads as `blocks`. Code keeps a gap at `blocks`,
+and records `note_kept_blocking`, when it defeats the claim, is a proof gap, starts
+"Nothing in code enforces: ", or is a review gap whose text quotes a severity word of
+medium or higher (critical, blocker, blocking, high, major, medium, important, P0,
+P1, or P2, in any case). Every other `note` gets `note: true` and holds nothing: it
+isn't work, and it needn't be written down. The result's `notes` lists each note
+gap, then each unverified claim.
+
 **Fix first, write down second.** For each gap, the judge says whether it's
 `closable`: `now` when the session can close it with the access the record shows
 (run the real thing, fix the code, finish the leftover, answer or fix the review
 finding), with `how`; or `not_now` when it needs something the session doesn't have,
 or lies outside the stated intent's scope, with `why_not`. A missing value reads as
-`not_now`. A gap that's `now` and doesn't defeat the claim is work: it raises
+`not_now`. A gap that's `now`, weighs `blocks`, and doesn't defeat the claim is work: it raises
 `closable_gap`, which comes before any text fix (code's step replaces the judge's
 own, recorded as `closable_first`), and it's left out of the text step
 even when it's written down. `text_only` is false while one remains. After the
@@ -409,14 +421,13 @@ order:
 1. `defeating_gap`: a gap with `defeats_claim: true` and `decision: none`. The step
    tells the session to fix it in this change, or to say in the PR why it's left.
 2. `contradicted_claim`: a claim in the `contradicted` state.
-3. `unverified_claim`: a claim in the `unverified` state.
-4. `undocumented_gaps`: a gap with `documented: false`.
-5. `mechanical`: failing or unreadable checks, a PR with no checks, or merge
+3. `undocumented_gaps`: a gap that weighs `blocks` with `documented: false`.
+4. `mechanical`: failing or unreadable checks, a PR with no checks, or merge
    conflicts (`mergeable` is `CONFLICTING` or `mergeStateStatus` is `DIRTY`; null is
    unknown, never a conflict). The judge's `mechanical.ok: false` adds to this
    blocker only when the code facts already show one of these; otherwise code
    ignores it and records `mechanical_overruled`.
-6. `hole_needs_person`: a gap with `defeats_claim: true` and `decision: declined`
+5. `hole_needs_person`: a gap with `defeats_claim: true` and `decision: declined`
    that isn't on record (see below). Only a person can clear it.
 
 **A known hole in the fix.** For each gap with `defeats_claim: true`, the judge also
@@ -457,15 +468,18 @@ Code routes each one:
   text, or `undocumented_gaps` applies. A claim it still contradicts stays a
   `contradicted_claim` text fix.
 
-`contradicted_claim`, `unverified_claim`, and `undocumented_gaps` are text fixes:
-the work may be fine, and only the words need to change. A contradicted claim is
-usually a stale or wrong statement in the PR text, such as a ticked box for
-something not done. They share one step with up to three parts, in order: the
-claims to correct ("Correct this statement so it matches the change, and list
-anything it leaves undone as a gap"), the claims to cite (where their evidence
-lives) or reword as unverified, then the Gaps block to paste (and the empty Intent
-block when that gap fired). `text_only` in the result is true when every blocker is
-a text fix.
+`contradicted_claim` and `undocumented_gaps` are text fixes: the work may be fine,
+and only the words need to change. A contradicted claim is usually a stale or wrong
+statement in the PR text, such as a ticked box for something not done. They share one
+step with up to two parts, in order: the claims to correct ("Correct this statement
+so it matches the change, and list anything it leaves undone as a gap"), then the
+Gaps block to paste (and the empty Intent block when that gap fired). `text_only` in
+the result is true when every blocker is a text fix.
+
+**Unverified claims are notes.** A claim in the `unverified` state may be true, and
+its evidence may live outside the record. It holds nothing, and it's listed in
+`notes` as `Claim not shown by this record: "<claim>" (<why>)`. A missing proof run
+still blocks as its own proof gap.
 
 **Pending checks wait.** Checks that are only pending (none failing, at least one
 queued or in progress) aren't a blocker: the merge waits for them anyway. The result
@@ -679,12 +693,13 @@ record. So the session writes an Intent block before it changes anything (the
 - When a PR is given and no block is found anywhere, code adds a `fit` note: "No
   stated intent: the goal, the smallest change, what is out of scope, and the target
   were not written down." Without a PR, there's no such note.
-- **Notes.** A note is a gap with `note: true` and `documented: null`. Code lists it
-  for the record, and it holds nothing: it isn't work, and it isn't a gap to write
-  down. Three findings are notes, because each rests on the judge's own reading and
-  the session has nothing to fix or write: no Intent block, an Intent block written
-  after the work started, and proof that cites only other work in the session. A
-  ready verdict prints each as `Note: <id> (<kind>) <text>`.
+- **Notes.** Code's own notes are gaps with `weight: note`, `note: true`, and
+  `documented: null`. Like the judge's notes, they hold nothing. Three findings are
+  code's notes, because each rests on the judge's own reading and the session has
+  nothing to fix or write: no Intent block, an Intent block written after the work
+  started, and proof that cites only other work in the session. A ready verdict
+  prints each note as `Note: <id> (<kind>) <text>`, and a not-ready verdict lists
+  them under `Notes (these don't hold the merge):`.
 
 ### The session's log
 
@@ -875,7 +890,7 @@ version 1:
 | `session_id`, `transcript`, `cwd`, `pr`, `pr_title`, `time`, `mode` | Which session, where, which PR, when, and `watch` or `on` |
 | `status`, `summary`, `blockers`, `question`, `next_step` | The verdict (`running` while a background run judges, `merged` or `closed` for a PR that's done); `summary` is one plain line with the status in words, the gaps to fix and to write down, and the question; `next_step` is the text the session is sent back with |
 | `user_check` | What a user expects, what was tested, and whether they match |
-| `gaps` | Each gap's `id`, `kind`, `text`, `documented`, and `closable` |
+| `gaps` | Each gap's `id`, `kind`, `text`, `documented`, `closable`, and `note` |
 | `closable_gaps` | The gaps the session can close now and hasn't been sent back for |
 | `rules_files` | The rules files the judge read for this PR |
 | `pending_checks` | The checks still running at the verdict |

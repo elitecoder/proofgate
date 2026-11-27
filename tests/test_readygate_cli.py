@@ -193,13 +193,15 @@ def test_blocker_order_and_also_open(tmp_path):
         gaps=[gap("retry path untested", kind="proof", defeats=True, documented=False)],
         also_open=["judge item"]), ["--pr", PR], path_prefix=gh)
     assert res["blockers"] == ["defeating_gap", "contradicted_claim",
-                               "unverified_claim", "undocumented_gaps", "mechanical"]
+                               "undocumented_gaps", "mechanical"]
     assert res["text_only"] is False
     assert "retry path untested" in res["next_step"]["missing"]
     assert len(res["also_open"]) == 3
     assert res["also_open"][0] == (
-        "1 claim is contradicted by the evidence; 1 claim is not shown by this record; "
+        "1 claim is contradicted by the evidence; "
         "1 gap is not written down where the reviewer will see it.")
+    assert res["notes"] == [
+        'Claim not shown by this record: "e2e passes" (nothing in this record shows it)']
     assert "e2e (failure)" in res["also_open"][1]
     assert res["also_open"][2] == "judge item"
 
@@ -266,9 +268,9 @@ def test_model_not_yet_with_a_work_blocker_keeps_its_step(tmp_path):
 
 def test_model_not_yet_with_only_text_blockers_gets_the_combined_step(tmp_path):
     r, res = _run(tmp_path, verdict(status="not_yet", next_step=STEP,
-                                    claims=[claim("CI is green", state="unverified")],
+                                    claims=[claim("CI is green", state="contradicted")],
                                     gaps=[gap("x", documented=False)]))
-    assert res["blockers"] == ["unverified_claim", "undocumented_gaps"]
+    assert res["blockers"] == ["contradicted_claim", "undocumented_gaps"]
     assert res["text_only"] is True
     assert res["next_step"] != STEP
     assert res["next_step"]["action"].startswith("Fix the text in one pass")
@@ -469,23 +471,26 @@ def test_prompt_is_the_current_text():
     p = rc.READY_PROMPT
     assert p.startswith("You are a merge-readiness judge for work done by a coding agent.")
     for needle in [
-        "THE BAR. Work may merge with gaps, as long as every gap is written down where the reviewer will see it",
+        "THE BAR. Work may merge with gaps, as long as every gap that blocks is written down where the reviewer will see it, and nothing is claimed that the evidence contradicts. A gap that is only a note never holds the work.",
+        "  weight: blocks or note. note when the gap is wording or a small item a careful reviewer would merge with",
+        "When unsure, blocks.\n",
         "STEP 1. FIND THE GAPS.", "STEP 2. ANSWER TWO QUESTIONS FOR EACH GAP.",
         "STEP 3. CHECK THE CLAIMS.", "STEP 4. MECHANICAL.", "CHOOSE A STATUS.",
         STEP3_TEXT,
-        '"gaps": [{"text": "<one line>", "kind": "proof" | "leftover" | "review" | "fit", "defeats_claim": true | false, "documented": true | false, "revisit_when": "<one line>", "decision": "none" | "declined" | "accepted", "decision_reason": "<one line>", "decision_evidence": "<E12, or the pull request note>", "accepted_by": "<who, or empty>", "accepted_on": "<YYYY-MM-DD, or empty>", "closable": "now" | "not_now", "how": "<one line, or empty>", "why_not": "<one line, or empty>"}],',
+        '"gaps": [{"text": "<one line>", "kind": "proof" | "leftover" | "review" | "fit", "defeats_claim": true | false, "weight": "blocks" | "note", "documented": true | false, "revisit_when": "<one line>", "decision": "none" | "declined" | "accepted", "decision_reason": "<one line>", "decision_evidence": "<E12, or the pull request note>", "accepted_by": "<who, or empty>", "accepted_on": "<YYYY-MM-DD, or empty>", "closable": "now" | "not_now", "how": "<one line, or empty>", "why_not": "<one line, or empty>"}],',
         '"claims": [{"claim": "<short quote>", "state": "supported" | "unverified" | "contradicted", "evidence": ["E12"], "why": "<one line>"}],\n',
-        "  ready      no claim is contradicted or unverified, no gap defeats the claim unless a person accepted it, every gap is documented, and mechanical passes or does not apply.\n",
+        "  ready      no claim is contradicted, no gap defeats the claim unless a person accepted it, every gap that blocks is documented and none of them can be closed now, and mechanical passes or does not apply. Notes and unverified claims may stay open.\n",
         "  not_yet    something is missing that the agent can do itself. Give exactly one next step, the first that applies:\n"
         "               1. a gap that defeats the claim with decision none: fix it in this change, or say in the pull request why it is left.\n"
-        "               2. text fixes, all in one step: correct each contradicted claim so it matches the change; for each unverified claim, cite where its evidence lives or reword it as unverified; and write every undocumented gap into the pull request's Gaps section. Put the lines to add in the action, ready to paste.\n"
+        "               2. text fixes, all in one step: correct each contradicted claim so it matches the change, and write every undocumented gap that blocks into the pull request's Gaps section. Put the lines to add in the action, ready to paste.\n"
         "               3. mechanical: name the failing checks or the conflict.\n"
         "             List everything else",
     ]:
         assert needle in p, needle
     for gone in ('"checks"', '"leftovers"', "Merge-ready means", "5. FIT.",
                  "unsupported", '"supported": true', "3. undocumented gaps:",
-                 "1. a contradicted claim", "4. mechanical"):
+                 "1. a contradicted claim", "4. mechanical",
+                 "for each unverified claim, cite where its evidence lives"):
         assert gone not in p, gone
     assert p.endswith('"proved_how": "<one line, or empty when not proven>"\n}\n')
 
@@ -747,8 +752,7 @@ def test_defeating_gap_outranks_a_contradicted_claim(tmp_path):
         claims=[claim("a", state="unverified"), claim("no known gaps",
                                                       state="contradicted")],
         gaps=[gap("b", defeats=True, documented=False)]))
-    assert res["blockers"] == ["defeating_gap", "contradicted_claim",
-                               "unverified_claim", "undocumented_gaps"]
+    assert res["blockers"] == ["defeating_gap", "contradicted_claim", "undocumented_gaps"]
     assert res["text_only"] is False
     assert res["next_step"]["missing"].startswith("A gap defeats the change's claim: b")
     r, res = _run(tmp_path, verdict(claims=[claim("no known gaps", state="contradicted")],
@@ -757,7 +761,7 @@ def test_defeating_gap_outranks_a_contradicted_claim(tmp_path):
     assert res["text_only"] is True
 
 
-def test_unverified_claims_and_gaps_share_one_step(tmp_path):
+def test_unverified_claims_are_notes_and_gaps_still_need_writing_down(tmp_path):
     g = gap("no browser run of the export button", kind="proof", documented=False)
     r, res = _run(tmp_path, verdict(
         claims=[claim("e2e passes", state="unverified",
@@ -765,44 +769,40 @@ def test_unverified_claims_and_gaps_share_one_step(tmp_path):
                 claim("reviewed", state="unverified"), claim("ran for real")],
         gaps=[g, DOCUMENTED]))
     assert r.returncode == 1
-    assert res["blockers"] == ["unverified_claim", "undocumented_gaps"]
+    assert res["blockers"] == ["undocumented_gaps"]
     assert res["text_only"] is True and res["next_step_by_code"] is True
     assert res["also_open"] == []
     step = res["next_step"]
-    assert step["missing"] == ("2 claims are not shown by this record; 1 gap is not "
-                               "written down where the reviewer will see it.")
-    assert '- "e2e passes" (the e2e run is in CI job 4411, not in this record)' \
-        in step["action"]
-    assert '- "reviewed"' in step["action"] and '"ran for real"' not in step["action"]
+    assert step["missing"] == "1 gap is not written down where the reviewer will see it."
+    assert step["action"].startswith("Add this block")
+    assert "e2e passes" not in step["action"]
     assert step["action"].endswith(res["gaps_block"])
-    assert step["done_when"] == (
-        "Every listed claim cites where its evidence lives or says it is unverified "
-        "and the pull request text (or your last message) carries every gap id in "
-        "the block.")
-    lines = r.stdout.splitlines()
-    assert lines[0] == "Not merge-ready yet."
-    assert lines[2].startswith("Do: Fix the text in one pass")
-    assert lines[3].startswith("Done when: Every listed claim")
-    assert lines[4] == "" and lines[5] == "Claims to cite or reword:"
-    assert r.stdout.rstrip("\n").endswith(res["gaps_block"])
+    assert res["notes"] == [
+        'Claim not shown by this record: "e2e passes" (the e2e run is in CI job 4411, '
+        'not in this record)',
+        'Claim not shown by this record: "reviewed" (nothing in this record shows it)']
+    out = r.stdout
+    assert out.index("Notes (these don't hold the merge):") < out.index(
+        '- Claim not shown by this record: "e2e passes"')
+    assert '"ran for real"' not in out
 
 
-def test_unverified_claims_alone_are_text_only(tmp_path):
+def test_unverified_claims_alone_are_ready_with_a_note(tmp_path):
     r, res = _run(tmp_path, verdict(claims=[claim("e2e passes", state="unverified")]))
-    assert res["blockers"] == ["unverified_claim"] and res["text_only"] is True
-    assert res["next_step"]["action"].startswith("For each claim below, cite")
-    assert "## Gaps" not in res["next_step"]["action"]
-    assert r.stdout.splitlines()[5:] == [
-        "Claims to cite or reword:", '- "e2e passes" (nothing in this record shows it)']
+    assert r.returncode == 0
+    assert res["status"] == "ready" and res["blockers"] == []
+    assert res["next_step"] is None
+    assert ('Note: Claim not shown by this record: "e2e passes" (nothing in this record '
+            'shows it)') in r.stdout.splitlines()
 
 
 def test_a_work_blocker_makes_text_only_false(tmp_path):
     gh = fake_gh(tmp_path, pr_json([check_run("e2e", "FAILURE")]))
-    r, res = _run(tmp_path, verdict(claims=[claim("e2e passes", state="unverified")]),
+    r, res = _run(tmp_path, verdict(claims=[claim("e2e passes", state="contradicted")]),
                   ["--pr", PR], path_prefix=gh)
-    assert res["blockers"] == ["unverified_claim", "mechanical"]
+    assert res["blockers"] == ["contradicted_claim", "mechanical"]
     assert res["text_only"] is False
-    assert res["next_step"]["action"].startswith("For each claim below, cite")
+    assert res["next_step"]["action"].startswith("Correct each claim below")
     assert "e2e (failure)" in res["also_open"][0]
     r, res = _run(tmp_path, verdict(evidence=["E2"]))
     assert res["blockers"] == [] and res["text_only"] is False
@@ -810,31 +810,31 @@ def test_a_work_blocker_makes_text_only_false(tmp_path):
 
 # --- contradicted claims are text fixes; pending checks wait ----------------------
 
-def test_three_part_text_step_in_order(tmp_path):
+def test_two_part_text_step_in_order(tmp_path):
     g = gap("no browser run", kind="proof", documented=False)
     r, res = _run(tmp_path, verdict(
         claims=[claim("e2e passes", state="unverified"),
                 claim("all review comments addressed", state="contradicted",
                       why="one comment is still open")],
         gaps=[g]))
-    assert res["blockers"] == ["contradicted_claim", "unverified_claim",
-                               "undocumented_gaps"]
+    assert res["blockers"] == ["contradicted_claim", "undocumented_gaps"]
     assert res["text_only"] is True and res["also_open"] == []
     step = res["next_step"]
     assert step["missing"] == (
-        "1 claim is contradicted by the evidence; 1 claim is not shown by this record; "
+        "1 claim is contradicted by the evidence; "
         "1 gap is not written down where the reviewer will see it.")
     action = step["action"]
     assert action.startswith("Fix the text in one pass: correct each contradicted claim")
-    assert action.index("Claims to correct:") < action.index("Claims to cite or reword:") \
-        < action.index(res["gaps_block"])
+    assert action.index("Claims to correct:") < action.index(res["gaps_block"])
+    assert "Claims to cite or reword:" not in action
     assert '- "all review comments addressed" (one comment is still open) ' + \
         rc.CORRECT_LINE in action
-    assert step["done_when"].startswith(
-        "Every contradicted claim is corrected to match the change and every listed claim")
+    assert step["done_when"] == (
+        "Every contradicted claim is corrected to match the change and the pull request "
+        "text (or your last message) carries every gap id in the block.")
     out = r.stdout
-    assert out.index("Claims to correct:") < out.index("Claims to cite or reword:") \
-        < out.index(res["gaps_block"])
+    assert out.index("Claims to correct:") < out.index(res["gaps_block"]) < out.index(
+        '- Claim not shown by this record: "e2e passes"')
 
 
 def _pending_pr(tmp_path, *runs, **over):

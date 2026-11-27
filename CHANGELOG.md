@@ -6,6 +6,17 @@ All notable changes to proofgate are documented here. Format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **`pg-ready`: small items and unverified claims are notes.** The judge weighs each
+  gap `blocks` or `note`. A note (wording, an outdated comment or name, an unmeasured
+  assumption, a low or nit review finding) holds nothing: it isn't work, and it
+  needn't be written down. Code keeps proof gaps, holes in the fix, unenforced rules,
+  and review findings rated medium or higher at `blocks`; a missing weight blocks. An
+  unverified claim is a note too, so `unverified_claim` is no longer a blocker. A
+  contradicted claim still blocks. Every verdict lists its notes, and the log marks
+  each note gap.
+
 ### Added
 
 - **`pg-ready`, a standalone ready check.** It reads a session transcript, and

@@ -37,7 +37,9 @@ def test_a_send_back_is_logged_with_what_the_session_was_told(tmp_path):
     assert row["judged"] is True and row["told"] == out["reason"]
     assert row["head"] == "abc1234def5678" and row["sent_back"] == 1
     assert [g["text"] for g in row["gaps"]] == ["the export never ran on a real table"]
-    assert set(row["gaps"][0]) == {"id", "kind", "text", "documented", "defeats", "closable"}
+    assert set(row["gaps"][0]) == {"id", "kind", "text", "documented", "defeats", "closable",
+                                   "note"}
+    assert row["gaps"][0]["note"] is False
     assert row["since_last"] is None and row["person_since_last"] == []
     assert row["blockers"] == ["closable_gap"] and row["user_check_match"] == "yes"
     assert isinstance(row["judge_seconds"], float) and row["summary"].startswith("Not ready")
