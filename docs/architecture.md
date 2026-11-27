@@ -365,7 +365,8 @@ reports findings:
   didn't happen. For review findings, the judge quotes the reviewer's own severity
   word and never assigns one. The older
   `supported: true|false` shape still parses: true is `supported`, false is
-  `unverified`.
+  `unverified`. Any other or missing state reads as `contradicted`, so a claim the
+  judge didn't settle blocks.
 - Code keeps each claim once: claims with the same words, ignoring case and
   spacing, become one claim in the worst state any of them had.
 - `enforcement`: for a change that adds or changes a rule (something must always,
@@ -390,10 +391,12 @@ text, an outdated comment, name, help text, or doc line, an unmeasured assumptio
 follow-up idea, or a review finding rated low or nit), and `blocks` for everything
 else. A missing or unknown weight reads as `blocks`. Code keeps a gap at `blocks`,
 and records `note_kept_blocking`, when it defeats the claim, is a proof gap, starts
-"Nothing in code enforces: ", or is a review gap whose text quotes a severity word of
+"Nothing in code enforces: ", is a review gap whose text quotes a severity word of
 medium or higher (critical, blocker, blocking, high, major, medium, important, P0,
-P1, or P2, in any case). Every other `note` gets `note: true` and holds nothing: it
-isn't work, and it needn't be written down. The result's `notes` lists each note
+P1, or P2, in any case), or names unfinished work (uncommitted, unpushed, not
+committed, pushed, finished, or done, a conflict, a failure, still running, in
+progress, or pending). Every other `note` gets `note: true` and holds nothing: it
+isn't work, it needn't be written down, and it stays out of the Gaps block to paste. The result's `notes` lists each note
 gap, then each unverified claim.
 
 **Fix first, write down second.** For each gap, the judge says whether it's

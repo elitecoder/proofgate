@@ -1707,7 +1707,7 @@ STEP 3. CHECK THE CLAIMS. List the claims that the pull request text and the age
 STEP 4. MECHANICAL. Checks are green and the branch has no conflicts. Use the mechanical facts. Do not guess. Each check carries its state and its own text (its description or summary); read that text before you say what a check ran, found, or did not run. With no pull request, this does not apply. A missing human approval is expected, because this judge runs before the final human review. When the mechanical facts say the merge state is unknown, judge mechanical on the check results alone.
 
 CHOOSE A STATUS.
-  ready      no claim is contradicted, no gap defeats the claim unless a person accepted it, every gap that blocks is documented and none of them can be closed now, and mechanical passes or does not apply. Notes and unverified claims may stay open.
+  ready      no claim is contradicted, no gap defeats the claim unless a person accepted it, every gap that blocks is documented and none of them can be closed now unless the session already tried, and mechanical passes or does not apply. Notes and unverified claims may stay open.
   not_yet    something is missing that the agent can do itself. Give exactly one next step, the first that applies:
                1. a gap that defeats the claim with decision none: fix it in this change, or say in the pull request why it is left.
                2. text fixes, all in one step: correct each contradicted claim so it matches the change, and write every undocumented gap that blocks into the pull request's Gaps section. Put the lines to add in the action, ready to paste.
@@ -1828,6 +1828,9 @@ BLOCKER_ORDER = ("defeating_gap", "closable_gap", "contradicted_claim", "undocum
                  "mechanical")
 TEXT_BLOCKERS = {"contradicted_claim", "undocumented_gaps"}
 WEIGHTS = ("blocks", "note")
+UNFINISHED_RE = re.compile(
+    r"\b(uncommitted|unpushed|not (?:yet )?(?:committed|pushed|finished|done)|conflicts?"
+    r"|fail(?:s|ed|ing|ure)?|still running|in progress|pending)\b", re.I)
 SEVERE_RE = re.compile(r"\b(critical|blocker|blocking|high|major|medium|important|p0|p1|p2)\b",
                        re.I)
 CORRECT_LINE = ("Correct this statement so it matches the change, and list anything "
@@ -1869,14 +1872,14 @@ def _dicts(v):
 
 
 def _claim_state(c):
-    """`state`, or the older `supported: true|false` shape. Anything else is
-    unverified: the claim was made, and nothing here shows it."""
+    """`state`, or the older `supported: true|false` shape. Anything else reads
+    as contradicted, so a claim the judge didn't settle blocks."""
     st = c.get("state")
     if st in CLAIM_STATES:
         return st
     if isinstance(c.get("supported"), bool):
         return "supported" if c["supported"] else "unverified"
-    return "unverified"
+    return "contradicted"
 
 
 DECISIONS = ("none", "declined", "accepted")
@@ -1915,7 +1918,7 @@ def normalize_verdict(v):
     for g in _dicts(v.get("gaps")):
         text = " ".join(_str(g.get("text")).split())
         if text:
-            gaps.append({"text": text, "kind": _str(g.get("kind")) or "gap",
+            gaps.append({"text": text, "kind": _str(g.get("kind")).strip().lower() or "gap",
                          "defeats_claim": g.get("defeats_claim"),
                          "documented": g.get("documented"),
                          "weight": g.get("weight") if g.get("weight") in WEIGHTS
@@ -2328,7 +2331,8 @@ def review_rounds(attempted):
 def weigh(gaps):
     """Settle each gap's weight. A note holds nothing. Code keeps a gap at blocks
     when it defeats the claim, is a proof gap, says nothing in code enforces a
-    rule, or is a review gap that quotes a medium-or-higher severity word.
+    rule, is a review gap that quotes a medium-or-higher severity word, or names
+    unfinished work (uncommitted, unpushed, failing, pending, a conflict).
     Returns the overrides."""
     overrides = []
     for g in gaps:
@@ -2340,7 +2344,9 @@ def weigh(gaps):
                else "a rule nothing in code enforces is never a note"
                if g["text"].startswith(ENFORCE_PREFIX)
                else "the review finding is rated %s" % SEVERE_RE.search(g["text"]).group(0)
-               if g["kind"] == "review" and SEVERE_RE.search(g["text"]) else "")
+               if g["kind"] == "review" and SEVERE_RE.search(g["text"])
+               else "it names unfinished work (%s)" % UNFINISHED_RE.search(g["text"]).group(0)
+               if UNFINISHED_RE.search(g["text"]) else "")
         if why:
             g["weight"] = "blocks"
             overrides.append({"rule": "note_kept_blocking",
@@ -2453,7 +2459,7 @@ def decide(verdict, facts, items_by_id, shown_ids, scope, doc_text, attempted=()
                               "detail": "%s appears in the pull request text or the "
                                         "last message" % g["id"]})
     overrides += weigh(gaps)
-    block = gapslib.render_block(gaps)
+    block = gapslib.render_block([g for g in gaps if not g.get("note")])
     problems, pending, mech_overrides = mechanical_state(facts, verdict["mechanical"])
     overrides += mech_overrides
     work = closable_now(gaps, attempted)

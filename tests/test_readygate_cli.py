@@ -479,7 +479,7 @@ def test_prompt_is_the_current_text():
         STEP3_TEXT,
         '"gaps": [{"text": "<one line>", "kind": "proof" | "leftover" | "review" | "fit", "defeats_claim": true | false, "weight": "blocks" | "note", "documented": true | false, "revisit_when": "<one line>", "decision": "none" | "declined" | "accepted", "decision_reason": "<one line>", "decision_evidence": "<E12, or the pull request note>", "accepted_by": "<who, or empty>", "accepted_on": "<YYYY-MM-DD, or empty>", "closable": "now" | "not_now", "how": "<one line, or empty>", "why_not": "<one line, or empty>"}],',
         '"claims": [{"claim": "<short quote>", "state": "supported" | "unverified" | "contradicted", "evidence": ["E12"], "why": "<one line>"}],\n',
-        "  ready      no claim is contradicted, no gap defeats the claim unless a person accepted it, every gap that blocks is documented and none of them can be closed now, and mechanical passes or does not apply. Notes and unverified claims may stay open.\n",
+        "  ready      no claim is contradicted, no gap defeats the claim unless a person accepted it, every gap that blocks is documented and none of them can be closed now unless the session already tried, and mechanical passes or does not apply. Notes and unverified claims may stay open.\n",
         "  not_yet    something is missing that the agent can do itself. Give exactly one next step, the first that applies:\n"
         "               1. a gap that defeats the claim with decision none: fix it in this change, or say in the pull request why it is left.\n"
         "               2. text fixes, all in one step: correct each contradicted claim so it matches the change, and write every undocumented gap that blocks into the pull request's Gaps section. Put the lines to add in the action, ready to paste.\n"
@@ -731,13 +731,13 @@ def test_non_production_paths():
 
 # --- claim states and the one text step ---------------------------------------
 
-def test_claim_states_parse():
+def test_claim_states_parse_and_an_unsettled_claim_blocks():
     v = rc.normalize_verdict(verdict(claims=[
         claim("a", state="supported"), claim("b", state="unverified"),
         claim("c", state="contradicted"), {"claim": "d", "state": "maybe"},
         {"claim": "e"}]))
     assert [c["state"] for c in v["claims"]] == [
-        "supported", "unverified", "contradicted", "unverified", "unverified"]
+        "supported", "unverified", "contradicted", "contradicted", "contradicted"]
 
 
 def test_old_boolean_claim_shape_maps():

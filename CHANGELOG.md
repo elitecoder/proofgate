@@ -14,7 +14,9 @@ All notable changes to proofgate are documented here. Format follows
   needn't be written down. Code keeps proof gaps, holes in the fix, unenforced rules,
   and review findings rated medium or higher at `blocks`; a missing weight blocks. An
   unverified claim is a note too, so `unverified_claim` is no longer a blocker. A
-  contradicted claim still blocks. Every verdict lists its notes, and the log marks
+  contradicted claim still blocks, and a claim with an unknown or missing state now
+  reads as contradicted. A gap that names unfinished work (uncommitted, unpushed,
+  failing, pending, a conflict) always blocks. Notes stay out of the Gaps block. Every verdict lists its notes, and the log marks
   each note gap.
 
 ### Added
