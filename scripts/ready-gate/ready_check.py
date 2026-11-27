@@ -2331,8 +2331,9 @@ def review_rounds(attempted):
 def weigh(gaps):
     """Settle each gap's weight. A note holds nothing. Code keeps a gap at blocks
     when it defeats the claim, is a proof gap, says nothing in code enforces a
-    rule, is a review gap that quotes a medium-or-higher severity word, or names
-    unfinished work (uncommitted, unpushed, failing, pending, a conflict).
+    rule, is a review gap that quotes a medium-or-higher severity word, or is a
+    leftover or fit gap that names unfinished work (uncommitted, unpushed,
+    failing, pending, a conflict).
     Returns the overrides."""
     overrides = []
     for g in gaps:
@@ -2346,7 +2347,7 @@ def weigh(gaps):
                else "the review finding is rated %s" % SEVERE_RE.search(g["text"]).group(0)
                if g["kind"] == "review" and SEVERE_RE.search(g["text"])
                else "it names unfinished work (%s)" % UNFINISHED_RE.search(g["text"]).group(0)
-               if UNFINISHED_RE.search(g["text"]) else "")
+               if g["kind"] in ("leftover", "fit") and UNFINISHED_RE.search(g["text"]) else "")
         if why:
             g["weight"] = "blocks"
             overrides.append({"rule": "note_kept_blocking",

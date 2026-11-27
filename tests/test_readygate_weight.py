@@ -89,6 +89,12 @@ def test_a_review_nit_can_be_a_note(tmp_path):
     assert r.returncode == 0 and res["status"] == "ready" and _kept(res) == []
 
 
+def test_a_minor_review_finding_that_describes_a_failure_can_be_a_note(tmp_path):
+    text = "Adversary MINOR at export.py:40: a failed rmdir leaves the folder unmarked"
+    r, res = _go(tmp_path, [_small(text, kind="review")])
+    assert r.returncode == 0 and res["status"] == "ready" and _kept(res) == []
+
+
 def test_a_gap_that_defeats_the_claim_is_never_a_note(tmp_path):
     r, res = _go(tmp_path, [_small(defeats_claim=True, decision="none")])
     assert res["blockers"][0] == "defeating_gap"

@@ -393,7 +393,7 @@ else. A missing or unknown weight reads as `blocks`. Code keeps a gap at `blocks
 and records `note_kept_blocking`, when it defeats the claim, is a proof gap, starts
 "Nothing in code enforces: ", is a review gap whose text quotes a severity word of
 medium or higher (critical, blocker, blocking, high, major, medium, important, P0,
-P1, or P2, in any case), or names unfinished work (uncommitted, unpushed, not
+P1, or P2, in any case), or is a `leftover` or `fit` gap that names unfinished work (uncommitted, unpushed, not
 committed, pushed, finished, or done, a conflict, a failure, still running, in
 progress, or pending). Every other `note` gets `note: true` and holds nothing: it
 isn't work, it needn't be written down, and it stays out of the Gaps block to paste. The result's `notes` lists each note
