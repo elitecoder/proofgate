@@ -8,6 +8,17 @@ All notable changes to proofgate are documented here. Format follows
 
 ### Changed
 
+- **The `Stop` hook gates only work headed for a pull request.** Before the claims
+  check or the ready step, the hook reads the session's record and its helpers'
+  records. Unless one shows an edit inside a git checkout, or a Bash call to
+  `git commit`, `git push`, `gh pr create`, or `gh pr merge`, the hook stops there,
+  with no model, `git`, or `gh` call. A command that only mentions one doesn't count.
+  A background `claude -p` call, a chat, or an ops session that only reads, runs
+  commands, or calls APIs now stops in about 75 ms instead of about 1.8 seconds, and
+  no longer starts the claims judge. A session that edits a checkout, commits, pushes,
+  or opens or merges a pull request is gated as before. So the claims check no longer
+  reads a send or deploy claim from a session that does none of those.
+  `pg_common.pr_bound` makes the decision.
 - **`pg-ready`: small items and unverified claims are notes.** The judge weighs each
   gap `blocks` or `note`. A note (wording, an outdated comment or name, an unmeasured
   assumption, a low or nit review finding) holds nothing: it isn't work, and it

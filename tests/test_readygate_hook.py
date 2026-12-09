@@ -1,7 +1,10 @@
 """The ready step in the Stop hook. Each test drives stop-gate.sh with a real
 Stop payload, a stub judge, and a fake gh on PATH. No model runs."""
+import atexit
 import json
 import os
+import shutil
+import tempfile
 import time
 
 from test_readygate_helpers import (
@@ -11,6 +14,10 @@ from test_verifygate_helpers import run_stop, stop_payload
 import ready_hook  # noqa: E402  (test_readygate_helpers puts scripts/ready-gate on the path)
 
 PR = "https://github.com/example/app/pull/7"
+# The sessions below edit files in this git checkout.
+REPO = os.path.realpath(tempfile.mkdtemp(prefix="pg-checkout-"))
+os.mkdir(os.path.join(REPO, ".git"))
+atexit.register(shutil.rmtree, REPO, True)
 
 
 def _gh(tmp_path, pr, branch_pr=True, missing=False, states=None):
@@ -73,7 +80,7 @@ def _data(tmp_path, mode, reply, **cfg):
 
 def _session(tmp_path, extra=()):
     return make_transcript(tmp_path / "t.jsonl", [
-        ("user", "Add export.", 0), ("edit", "/repo/src/export.py", 1),
+        ("user", "Add export.", 0), ("edit", REPO + "/src/export.py", 1),
         ("bash", "./export.sh --real", True, "wrote out.csv", 2)] + list(extra))
 
 
@@ -97,7 +104,7 @@ def _record(dd, sid="s1", settle=True):
         time.sleep(0.1)
 
 
-def _edit(minute, path="/repo/src/export.py"):
+def _edit(minute, path=REPO + "/src/export.py"):
     return ("edit", path, minute)
 
 
@@ -191,12 +198,12 @@ def test_only_a_change_that_can_move_the_verdict_is_judged(tmp_path):
     assert stop() == 1
     assert stop() == 1, "an identical stop"
     reads = [("bash", "grep -rn export src", True, "src/export.py", 3),
-             ("bash", "cat /repo/src/export.py", True, "def export(): ...", 4),
+             ("bash", "cat %s/src/export.py" % REPO, True, "def export(): ...", 4),
              ("text", "It reads rows.", 5)]
     assert stop(reads) == 1, "a turn that only reads and answers"
     other = reads + [("bash", "python3 -m pytest -q", True, "5 passed", 6)]
     assert stop(other) == 1, "a run outside the PR's checkout"
-    ran = other + [("bash", "cd /repo && ./export.sh --real", True, "ok", 7)]
+    ran = other + [("bash", "cd %s && ./export.sh --real" % REPO, True, "ok", 7)]
     assert stop(ran) == 2, "a run in the PR's checkout"
     edited = ran + [_edit(8)]
     assert stop(edited) == 3, "an edit to the PR's files"
@@ -279,7 +286,7 @@ def test_review_work_is_sent_back_twice_then_only_written_down(tmp_path):
 def _other_work(tmp_path, extra=()):
     """A session that never touched the PR's files."""
     return make_transcript(tmp_path / "t.jsonl", [
-        ("user", "Tidy the notes.", 0), ("edit", "/repo/notes/plan.txt", 1),
+        ("user", "Tidy the notes.", 0), ("edit", REPO + "/notes/plan.txt", 1),
         ("bash", "./notes.sh --check", True, "ok", 2)] + list(extra))
 
 
@@ -296,7 +303,7 @@ def test_another_sessions_pr_on_the_checkouts_branch_is_not_this_sessions(tmp_pa
 
 def test_the_checkouts_pr_is_the_sessions_when_it_pushed_the_branch(tmp_path):
     dd = _data(tmp_path, "on", NOT_YET)
-    tr = _other_work(tmp_path, [("bash", "git -C /repo push -u origin feat-export", True,
+    tr = _other_work(tmp_path, [("bash", "git -C %s push -u origin feat-export" % REPO, True,
                                  "pushed", 3)])
     _, out = _stop(tmp_path, dd, _gh(tmp_path, PRJ), tr)
     assert out["decision"] == "block" and _record(dd)["pr"] == PR

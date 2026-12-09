@@ -15,6 +15,9 @@ transcript supplies the trace, and the claim when the hook input lacks it.
 Fails open on any error: a flaky/missing model, a judge timeout, a malformed
 transcript, or a parse failure all return PASS so the gate never wedges a
 session.
+
+Both steps run only for work headed for a pull request (pg_common.pr_bound).
+Any other session stops without a model, git, or gh call.
 """
 import json
 import os
@@ -364,6 +367,9 @@ def main():
         return
     data = json.loads(sys.stdin.read())
     if not isinstance(data, dict):
+        return
+    if not pg.pr_bound(str(data.get("transcript_path") or ""),
+                       str(data.get("cwd") or "")):
         return
     sid = pg.sanitize_id(data.get("session_id"))
     active = bool(data.get("stop_hook_active"))

@@ -32,6 +32,15 @@ release still loads.
 The Stop gate is an LLM judge, and `gates.llm_judge` is its only switch. It's on by
 default; set it to `false` to turn the gate off entirely.
 
+The gate, and the ready step below, run only when the session's work is headed for a
+pull request: the session's record, or one of its helpers' records, shows an edit
+inside a git checkout, or a Bash call to `git commit`, `git push`, `gh pr create`, or
+`gh pr merge`. A command that only mentions one doesn't count. Any other session,
+such as a background `claude -p` call, a chat, or an ops session that only reads, runs
+commands, or calls APIs, stops without a model, `git`, or `gh` call. So the gate
+doesn't check a claim in a session that never edits a checkout or commits, pushes,
+opens, or merges.
+
 When the agent tries to end a turn, the gate renders the session transcript: every
 tool call and its real output (a test runner's `4 passed`, a `git push`'s output,
 edits), in order, together with the final summary. It asks the model whether the

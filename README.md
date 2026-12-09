@@ -147,7 +147,7 @@ parts that run on every prompt.
 
 | Component | Type | What it does |
 |---|---|---|
-| verify-gate | `Stop` hook | A model reads the transcript and blocks an unsupported push, send, test-pass, or deploy claim. Blocks at most twice per turn; `UNVERIFIED` skips it; fails open. |
+| verify-gate | `Stop` hook | A model reads the transcript and blocks an unsupported push, send, test-pass, or deploy claim. Runs only for work headed for a pull request. Blocks at most twice per turn; `UNVERIFIED` skips it; fails open. |
 | gatekeeper | `PreToolUse` hook | Matches command heads against the shipped rules plus your `rules.local.tsv`, and answers deny, ask, or require-token. |
 | pg-grant | CLI | Mints a single-use, 15-minute override token for a `require-token` rule. Refuses to run without a TTY. |
 | turn-context | `UserPromptSubmit` hook | Adds a UTC timestamp and a 4-line card to every prompt (about 30 tokens). Direct orders (0.4% of corpus prompts) get an authority card; pushback (0.1%) gets a re-verify card. |

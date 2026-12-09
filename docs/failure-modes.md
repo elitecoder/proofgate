@@ -27,6 +27,8 @@ must check state, not vocabulary.
 **proofgate piece.** verify-gate (`Stop` hook): an LLM reads the session transcript — the
 tool calls and their real outputs — and blocks the stop only when the summary asserts a
 specific external-effect action the transcript does not support, naming the discrepancy.
+It reads only sessions whose work is headed for a pull request: an edit inside a git
+checkout, or a commit, push, `gh pr create`, or `gh pr merge` in the session or a helper.
 
 ### 2. The unpushed push
 
@@ -52,7 +54,9 @@ completes after the first one.
 
 **proofgate piece.** verify-gate: the judge looks in the transcript for a send-class
 command (`curl`, `mail`, `gh pr comment`, …) before accepting a "sent"/"posted" claim.
-No send command in the trace, no stop.
+No send command in the trace, no stop. Honest limit: a session that never edits a
+checkout or commits, pushes, opens, or merges isn't checked, so an unsent send in an
+ops-only session gets through.
 
 ---
 

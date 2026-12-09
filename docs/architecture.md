@@ -35,8 +35,10 @@ Claude Code session
 │                              thresholds (PROOFGATE_SCOPE_BUDGET / config.json)
 │
 └── Stop ──────────────────▶ scripts/verify-gate/stop-gate.sh
-      stdin: {transcript_path, renders the turn's tool calls + their real outputs
-        last_assistant_message} from the transcript, takes the final summary from
+      stdin: {transcript_path, stops at once unless the session's work is headed
+        last_assistant_message} for a pull request (pg_common.pr_bound); otherwise
+                               renders the turn's tool calls + their real outputs
+                               from the transcript, takes the final summary from
                                last_assistant_message, and asks an LLM whether the
                                summary's external-effect claims are supported by
                                that transcript (durable ledger passed as a
@@ -796,7 +798,9 @@ merge made another way (`gh api`, the web page, a push to the base branch).
 With `ready_gate` set to `watch` or `on` in `config.json`, the `Stop` hook also runs
 the ready check (`scripts/ready-gate/ready_hook.py`), through `pg-ready`'s own code
 path (`ready_check.run`). With `off`, the default, the hook does exactly what it did
-before. The step runs after the claims check. A stop the claims check blocks doesn't
+before. Like the claims check, the step runs only for work headed for a pull request
+(`pg_common.pr_bound`; see [The Stop gate](configuration.md#the-stop-gate-verify-gate)).
+The step runs after the claims check. A stop the claims check blocks doesn't
 run it, and the two share the claims check's block count, so together they block at
 most twice in a turn. The `Stop` hook's timeout is 480 seconds, enough for a judge
 call (240 seconds) and its `gh` reads.

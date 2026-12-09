@@ -68,7 +68,7 @@ MAX_REVIEWS_SEEN = 30
 MAX_RUNS_SEEN = 40
 _REVIEW_WORD_RE = re.compile(r"review|adversar|audit|critic", re.I)
 RULES_TOTAL_CHARS = 30000
-EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+EDIT_TOOLS = pg.EDIT_TOOLS
 AGENT_TOOLS = {"Agent", "Task"}
 PR_FIELDS = ("title,body,commits,files,statusCheckRollup,reviewDecision,"
              "mergeStateStatus,mergeable,headRefOid,headRefName,baseRefName,isDraft,url,"
@@ -265,9 +265,7 @@ def _read_notification(content, ts, by_tool_id):
 
 # --- helper records -----------------------------------------------------------
 
-def helpers_dir(transcript):
-    """Where Claude Code keeps the session's helper records."""
-    return os.path.join(os.path.splitext(transcript)[0], "subagents")
+helpers_dir = pg.helpers_dir
 
 
 def _helper_metas(folder):

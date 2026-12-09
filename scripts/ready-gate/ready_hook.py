@@ -1,8 +1,9 @@
 """proofgate ready step: runs pg-ready from the Stop hook.
 
 stop_gate.py calls step() after its claims check when config.json sets
-ready_gate to watch or on. The step finds the session's pull request, skips
-when nothing that can change the verdict changed (see fingerprint), runs
+ready_gate to watch or on, and only for a session whose work is headed for a
+pull request (pg_common.pr_bound). The step finds the session's pull request,
+skips when nothing that can change the verdict changed (see fingerprint), runs
 pg-ready's own code path (ready_check.run), and writes one record per session.
 
 watch starts the judge in the background and returns at once: the record reads
