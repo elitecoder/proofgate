@@ -747,7 +747,8 @@ while it still works and before it asks a person to approve. It follows `ready_g
    over only when the pull request's head and text are still the ones judged; a
    verdict on an older state is dropped. A helper is never handed the steps.
 3. **At the stop.** A `Stop` that finds an early run still going waits for it, up to
-   300 seconds. A `Stop` at the judged state hands the early verdict over without
+   120 seconds, so the wait, the claims check, and a new judge call fit in the
+   `Stop` hook's 480 seconds. A `Stop` at the judged state hands the early verdict over without
    judging again. Any other `Stop` judges as usual.
 
 In `watch`, the early run only writes the record. Without a marker, the wrapper
@@ -849,8 +850,9 @@ call (240 seconds) and its `gh` reads.
      hook's, so nothing holds the session's terminal. The record reads `running`,
      with the run's `pid`, until the run writes the result. One run per session: a
      stop with a newer state while a run is going sets `queued`, and the run judges
-     once more when it finishes. A run is never killed, so its judge is never
-     orphaned. A run that fails, or takes more than 480 seconds, writes its error to
+     once more when it finishes. When a run stops for any reason, its judge's process
+     group is killed first, so the judge is never orphaned. A run that fails, or takes
+     more than 480 seconds, writes its error to
      the record. A `running` record whose process is gone reads as "the background
      judge ended without a result", and the next stop judges again. The timeout is
      raised as its own exception, not an I/O error, so no code that catches I/O

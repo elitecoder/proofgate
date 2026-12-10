@@ -54,6 +54,8 @@ def test_list_open_closed_and_all(tmp_path):
     args = (tmp_path / "gh-args.txt").read_text()
     assert ("pr list --repo o/r --state merged --search proofgate:gaps in:body "
             "--json number,title,url,mergedAt,body --limit 200") in args
+    assert ("pr list --repo o/r --state merged --search closes in:body "
+            "--json number,title,url,mergedAt,body --limit 200") in args
     closed = json.loads(_run(tmp_path, ["list", "--repo", "o/r", "--state", "closed",
                                         "--json"]).stdout)
     assert {(x["id"], x["closed_by"]) for x in closed} == {(A, 2), (B, 1)}
@@ -123,3 +125,14 @@ def test_gh_failure_exits_2(tmp_path):
 
 def test_pg_gaps_is_executable():
     assert os.access(PG_GAPS, os.X_OK)
+
+
+def test_a_close_line_in_a_pull_request_with_no_gaps_block_closes_the_gap(monkeypatch):
+    follow_up = {"number": 4, "title": "four", "url": "https://x/pull/4", "mergedAt": _ago(1),
+                 "body": "Fixes the logger.\n\n- [x] closes `%s` from #2\n" % C}
+    def search(repo, limit, query):
+        return PRS if query.startswith("proofgate:gaps") else [follow_up, PRS[0]]
+    monkeypatch.setattr(gapslib, "_merged_search", search)
+    prs = gapslib.merged_prs("o/r", 200)
+    assert [p["number"] for p in prs] == [2, 1, 3, 4]
+    assert {x["id"]: x["state"] for x in gapslib.collect(prs)}[C] == "closed"

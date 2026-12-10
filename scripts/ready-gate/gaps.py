@@ -89,8 +89,18 @@ class GhError(Exception):
 
 
 def merged_prs(repo, limit):
-    cmd = ["gh", "pr", "list", "--repo", repo, "--state", "merged",
-           "--search", "proofgate:gaps in:body",
+    """Merged pull requests whose body holds a Gaps block or a close line."""
+    seen, out = set(), []
+    for query in ("proofgate:gaps in:body", "closes in:body"):
+        for p in _merged_search(repo, limit, query):
+            if p.get("number") not in seen:
+                seen.add(p.get("number"))
+                out.append(p)
+    return out
+
+
+def _merged_search(repo, limit, query):
+    cmd = ["gh", "pr", "list", "--repo", repo, "--state", "merged", "--search", query,
            "--json", "number,title,url,mergedAt,body", "--limit", str(limit)]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True,

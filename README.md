@@ -213,7 +213,8 @@ holds the merge until the verdict is ready and no check is still running:
 `"ready_repos": {"owner/repo": {"merge_gate": "on", "reviews": "none"}}`.
 `"reviews": "none"` says pull requests there merge without a review, so a missing
 review isn't a gap. Register `scripts/ready-gate/merge-gate.sh` as a `PreToolUse`
-hook on `Bash`.
+hook on `Bash` with a `timeout` of 480 seconds. With a shorter timeout, a fresh
+judge call can run past it, and the merge goes through unjudged.
 
 To give the judge a repository's standing rules, commit them to
 `.proofgate/ready-rules.md` in that repository, or list files in `config.json`:

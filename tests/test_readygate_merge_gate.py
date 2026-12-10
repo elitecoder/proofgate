@@ -177,3 +177,25 @@ def test_the_merge_call_is_read_as_the_shell_reads_it():
                                                    "example/app": {"reviews": "none"}}},
                                   PR) == {"reviews": "none"}
     assert ready_hook.repo_policy({"ready_repos": ["x"]}, PR) == {}
+
+
+def test_a_no_or_a_question_is_not_the_persons_word(tmp_path):
+    dd = _data(tmp_path, "on", _work(), ready_repos=ON)
+    gh = _gh(tmp_path, PRJ)
+    assert _merge(tmp_path, dd, gh)
+    for said in ("Don't merge it yet.", "Should we merge this?", "Do not ship it.",
+                 "Wait, merge it after the review lands.", "never merge it without me"):
+        later = ("raw", {"type": "user", "timestamp": "2099-01-01T00:00:00.000Z",
+                         "message": {"role": "user", "content": said}})
+        assert _merge(tmp_path, dd, gh, tr=_session(tmp_path, [later])), said
+    assert ready_hook.says_merge("Looks good. Ship it!")
+    assert ready_hook.says_merge("Is CI green? Merge it.")
+
+
+def test_a_leading_cd_picks_the_folder_the_gate_reads(tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    assert ready_hook._cd_target("cd %s && gh pr merge 7" % other, str(tmp_path)) == str(other)
+    assert ready_hook._cd_target("cd other && gh pr merge 7", str(tmp_path)) == str(other)
+    assert ready_hook._cd_target("cd /no/such/dir && gh pr merge", str(tmp_path)) == str(tmp_path)
+    assert ready_hook._cd_target("gh pr merge 7", str(tmp_path)) == str(tmp_path)

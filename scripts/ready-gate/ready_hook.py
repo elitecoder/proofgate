@@ -56,7 +56,7 @@ RECENT_PUSH_S = 600
 GH_TIMEOUT_S = 30
 GIT_TIMEOUT_S = 20
 BACKGROUND_TIMEOUT_S = 480
-EARLY_WAIT_S = 300
+EARLY_WAIT_S = 120
 LOG_SCHEMA = 1
 LOG_PROMPTS = 5
 LOG_PROMPT_CHARS = 400
@@ -123,7 +123,7 @@ def _calls(cmd, head, *subs):
             wrapped = wrapped or os.path.basename(toks[j]) in pg.WRAPPERS
             j += 1
         if (j < len(toks) and os.path.basename(toks[j]) == head
-                and pg._sub_tokens(head, toks[j + 1:], len(subs)) == list(subs)):
+                and (not subs or pg._sub_tokens(head, toks[j + 1:], len(subs)) == list(subs))):
             out.append(toks[j + 1:])
     return out
 
@@ -475,6 +475,7 @@ def step(data, dd, cfg, turn_blocks, turn_cap):
     sid = str(data.get("session_id") or "")
     transcript = str(data.get("transcript_path") or "")
     cwd = str(data.get("cwd") or "")
+    url = None
     try:
         parsed = rc.parse_transcript(transcript)
         url, from_branch, ended, err = find_pr(transcript, cwd, parsed)
@@ -526,7 +527,7 @@ def step(data, dd, cfg, turn_blocks, turn_cap):
                   judged=True)
         return out
     except Exception as e:  # advisory: never block on our own failure
-        _write_error(dd, sid, transcript, None, m, cwd, "ready step failed: %s" % e)
+        _write_error(dd, sid, transcript, url, m, cwd, "ready step failed: %s" % e)
         return {}
 
 
@@ -1061,6 +1062,20 @@ MERGE_VALUE_FLAGS = {"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", 
 _MERGE_WORD_RE = re.compile(
     r"\b(admin[- ]?merge|merge\s+(it|this|that|anyway|now|the\s+pr)|go\s+ahead\s+and\s+merge|"
     r"ship\s+it)\b", re.I)
+_NOT_RE = re.compile(r"\b(not|don'?t|never|no|won'?t|can'?t|shouldn'?t|wait|hold|before)\b",
+                     re.I)
+_SENTENCE_RE = re.compile(r"[^.!?\n]+[.!?]?")
+
+
+def says_merge(text):
+    """True when a sentence in text tells the session to merge: it carries a merge
+    word, isn't a question, and has no not, don't, never, no, wait, hold, or
+    before ahead of the merge word."""
+    for s in _SENTENCE_RE.findall(text or ""):
+        m = _MERGE_WORD_RE.search(s)
+        if m and not s.rstrip().endswith("?") and not _NOT_RE.search(s[:m.start()]):
+            return True
+    return False
 
 
 def merge_targets(cmd):
@@ -1116,7 +1131,7 @@ def _person_said_merge(transcript, since):
             text = rc._user_text(content)
             at = rc.to_epoch(obj.get("timestamp"))
             if rc._is_real_prompt(obj, text) and cut is not None and at is not None and at > cut:
-                said = bool(_MERGE_WORD_RE.search(text))
+                said = says_merge(text)
     return said
 
 

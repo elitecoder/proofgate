@@ -1770,6 +1770,14 @@ def resolve_judge_cmd(cli_cmd, cfg):
     return DEFAULT_JUDGE_CMD
 
 
+def _kill_judge(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    proc.wait()
+
+
 def run_judge(cmd, prompt, timeout):
     """Pipe the prompt into the judge. Returns (stdout, error_string)."""
     env = dict(os.environ)
@@ -1784,12 +1792,11 @@ def run_judge(cmd, prompt, timeout):
     try:
         out, err = proc.communicate(prompt, timeout=timeout)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        proc.wait()
+        _kill_judge(proc)
         return None, "judge timed out after %ds" % timeout
+    except BaseException:
+        _kill_judge(proc)
+        raise
     if proc.returncode != 0:
         tail = (err or out or "").strip().splitlines()
         return None, "judge exited %d: %s" % (
@@ -1920,7 +1927,7 @@ def normalize_verdict(v):
         if text:
             gaps.append({"text": text, "kind": _str(g.get("kind")).strip().lower() or "gap",
                          "defeats_claim": g.get("defeats_claim"),
-                         "documented": g.get("documented"),
+                         "documented": g.get("documented") is True,
                          "weight": g.get("weight") if g.get("weight") in WEIGHTS
                          else "blocks",
                          "revisit_when": " ".join(_str(g.get("revisit_when")).split()),

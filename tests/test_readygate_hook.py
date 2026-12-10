@@ -557,10 +557,10 @@ def test_a_failure_in_the_background_leaves_the_error(tmp_path):
 
 def test_a_background_timeout_leaves_the_error(tmp_path, monkeypatch):
     import ready_hook
-    dd = _data(tmp_path, "watch", NOT_YET, ready_judge_cmd=_slow_judge(tmp_path, NOT_YET, 5))
+    dd = _data(tmp_path, "watch", NOT_YET, ready_judge_cmd=_slow_judge(tmp_path, NOT_YET, 8))
     monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(dd))
     monkeypatch.setenv("PATH", _gh(tmp_path, PRJ) + os.pathsep + os.environ["PATH"])
-    monkeypatch.setattr(ready_hook, "BACKGROUND_TIMEOUT_S", 1)
+    monkeypatch.setattr(ready_hook, "BACKGROUND_TIMEOUT_S", 3)
     tr = _session(tmp_path)
     rec = ready_hook.new_record("s1", str(tr), PR, "watch", {})
     rec.update(status="running", run={"pid": os.getpid(), "token": "tok"})
@@ -571,7 +571,10 @@ def test_a_background_timeout_leaves_the_error(tmp_path, monkeypatch):
     ready_hook.background(str(job))
     rec = _record(dd)
     assert rec["status"] == "error"
-    assert rec["error"] == "background judge failed: the background judge took more than 1 seconds"
+    assert rec["error"] == "background judge failed: the background judge took more than 3 seconds"
+    time.sleep(8)
+    log = tmp_path / "runs.log"
+    assert "end" not in (log.read_text() if log.exists() else ""), "the judge was killed"
 
 
 # --- on doesn't interrupt a conversation --------------------------------------------
@@ -721,3 +724,29 @@ def test_the_background_timeout_is_not_swallowed_as_an_io_error():
             raise AssertionError("caught as an I/O error")
     except ready_hook.BackgroundTimeout:
         pass
+
+
+def test_a_failed_step_keeps_the_pull_request_on_its_error(tmp_path, monkeypatch):
+    import ready_hook
+    dd = _data(tmp_path, "on", NOT_YET)
+    monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(dd))
+    monkeypatch.setenv("PATH", _gh(tmp_path, PRJ) + os.pathsep + os.environ["PATH"])
+    def boom(*a, **k):
+        raise RuntimeError("disk full")
+    monkeypatch.setattr(ready_hook, "checkouts", boom)
+    tr = _session(tmp_path)
+    out = ready_hook.step({"session_id": "s1", "transcript_path": str(tr),
+                           "cwd": str(tmp_path)}, str(dd), {"ready_gate": "on"}, 0, 2)
+    assert out == {}
+    rec = _record(dd)
+    assert rec["error"] == "ready step failed: disk full" and rec["pr"] == PR
+
+
+def test_the_stop_steps_worst_case_fits_the_stop_hooks_timeout():
+    import stop_gate
+    from test_readygate_helpers import ROOT, ready_check as rc
+    hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text())
+    [stop] = [h for group in hooks["hooks"]["Stop"] for h in group["hooks"]]
+    worst = (stop_gate.JUDGE_TIMEOUT_S + ready_hook.EARLY_WAIT_S + rc.JUDGE_TIMEOUT_S
+             + rc.GH_TIMEOUT_S)
+    assert worst < stop["timeout"] == ready_hook.BACKGROUND_TIMEOUT_S

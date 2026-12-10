@@ -183,3 +183,14 @@ def test_spent_review_rounds_leave_notes_out_of_the_held_list(tmp_path):
     note_id, real_id = res["gaps"][0]["id"], res["gaps"][1]["id"]
     [spent] = [o["detail"] for o in res["overrides"] if o["rule"] == "review_rounds_spent"]
     assert real_id in spent and note_id not in spent
+
+
+def test_a_blocking_gap_with_no_documented_value_must_be_written_down(tmp_path):
+    for value in (None, "false", "yes"):
+        g = gap("the retry path was never run", kind="leftover", documented=value)
+        g.update(closable="not_now", weight="blocks")
+        if value is None:
+            del g["documented"]
+        r, res = _go(tmp_path, [g])
+        assert res["blockers"] == ["undocumented_gaps"], value
+        assert res["gaps"][0]["documented"] is False
