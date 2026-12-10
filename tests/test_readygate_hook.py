@@ -742,7 +742,7 @@ def test_a_failed_step_keeps_the_pull_request_on_its_error(tmp_path, monkeypatch
     assert rec["error"] == "ready step failed: disk full" and rec["pr"] == PR
 
 
-def test_the_stop_steps_worst_case_fits_the_stop_hooks_timeout():
+def test_the_early_wait_and_both_judges_fit_the_stop_hooks_timeout():
     import stop_gate
     from test_readygate_helpers import ROOT, ready_check as rc
     hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text())

@@ -194,3 +194,10 @@ def test_a_blocking_gap_with_no_documented_value_must_be_written_down(tmp_path):
         r, res = _go(tmp_path, [g])
         assert res["blockers"] == ["undocumented_gaps"], value
         assert res["gaps"][0]["documented"] is False
+
+
+def test_a_note_is_not_counted_as_a_gap_to_write_down():
+    rec = {"status": "not_yet", "closable_gaps": [], "gaps": [
+        {"id": "g-1", "documented": False, "note": True, "defeats": False},
+        {"id": "g-2", "documented": False, "note": False, "defeats": False}]}
+    assert ready_hook.summary(rec).endswith("0 to fix, 1 to write down")

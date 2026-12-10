@@ -190,6 +190,9 @@ def test_a_no_or_a_question_is_not_the_persons_word(tmp_path):
         assert _merge(tmp_path, dd, gh, tr=_session(tmp_path, [later])), said
     assert ready_hook.says_merge("Looks good. Ship it!")
     assert ready_hook.says_merge("Is CI green? Merge it.")
+    for said in ("Merge it after CI passes.", "Merge it once the review lands",
+                 "merge it if the checks are green", "Merge it later.", "Merge it, no wait."):
+        assert not ready_hook.says_merge(said), said
 
 
 def test_a_leading_cd_picks_the_folder_the_gate_reads(tmp_path):
@@ -199,3 +202,6 @@ def test_a_leading_cd_picks_the_folder_the_gate_reads(tmp_path):
     assert ready_hook._cd_target("cd other && gh pr merge 7", str(tmp_path)) == str(other)
     assert ready_hook._cd_target("cd /no/such/dir && gh pr merge", str(tmp_path)) == str(tmp_path)
     assert ready_hook._cd_target("gh pr merge 7", str(tmp_path)) == str(tmp_path)
+    assert ready_hook._cd_target("cd -- %s && gh pr merge 7" % other, str(tmp_path)) == str(other)
+    assert ready_hook._cd_target("cd -P other && gh pr merge 7", str(tmp_path)) == str(other)
+    assert ready_hook._cd_target("gh pr merge 7; cd %s" % other, str(tmp_path)) == str(tmp_path)

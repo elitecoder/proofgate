@@ -453,7 +453,7 @@ def summary(rec):
     fix = {g["id"] for g in rec.get("closable_gaps") or []}
     fix |= {g["id"] for g in rec.get("gaps") or [] if g.get("defeats")}
     write = [g for g in rec.get("gaps") or [] if g.get("documented") is False
-             and g["id"] not in fix]
+             and not g.get("note") and g["id"] not in fix]
     line = "%s: %d to fix, %d to write down" % (words, len(fix), len(write))
     if rec.get("question"):
         line += "; question: %s" % rec["question"]
@@ -1062,18 +1062,20 @@ MERGE_VALUE_FLAGS = {"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", 
 _MERGE_WORD_RE = re.compile(
     r"\b(admin[- ]?merge|merge\s+(it|this|that|anyway|now|the\s+pr)|go\s+ahead\s+and\s+merge|"
     r"ship\s+it)\b", re.I)
-_NOT_RE = re.compile(r"\b(not|don'?t|never|no|won'?t|can'?t|shouldn'?t|wait|hold|before)\b",
-                     re.I)
+_NOT_RE = re.compile(r"\b(not|don'?t|never|no|won'?t|can'?t|shouldn'?t|wait|hold|before|"
+                     r"after|once|if|when|until|unless|later)\b", re.I)
 _SENTENCE_RE = re.compile(r"[^.!?\n]+[.!?]?")
 
 
 def says_merge(text):
-    """True when a sentence in text tells the session to merge: it carries a merge
-    word, isn't a question, and has no not, don't, never, no, wait, hold, or
-    before ahead of the merge word."""
+    """True when a sentence in text tells the session to merge now: it carries a
+    merge word, isn't a question, and has no negation or condition (not, don't,
+    never, no, wait, hold, before, after, once, if, when, until, unless, later)
+    anywhere in it."""
     for s in _SENTENCE_RE.findall(text or ""):
         m = _MERGE_WORD_RE.search(s)
-        if m and not s.rstrip().endswith("?") and not _NOT_RE.search(s[:m.start()]):
+        if m and not s.rstrip().endswith("?") and not _NOT_RE.search(
+                s[:m.start()] + " " + s[m.end():]):
             return True
     return False
 
@@ -1105,11 +1107,16 @@ def merge_targets(cmd):
 
 
 def _cd_target(cmd, cwd):
-    """The folder a leading `cd <dir>` in the command moves to, else cwd."""
-    for rest in _calls(cmd, "cd"):
-        d = os.path.expanduser(rest[0]) if rest else ""
-        d = d if os.path.isabs(d) else os.path.join(cwd, d)
-        return d if os.path.isdir(d) else cwd
+    """The folder a `cd <dir>` ahead of the first `gh pr merge` moves to, else cwd.
+    Options such as -P and -- are skipped."""
+    for seg in pg.segments(cmd or ""):
+        if _calls(seg, "gh", "pr", "merge"):
+            break
+        for rest in _calls(seg, "cd"):
+            args = [t for t in rest if not t.startswith("-")]
+            d = os.path.expanduser(args[0]) if args else ""
+            d = d if os.path.isabs(d) else os.path.join(cwd, d)
+            return d if os.path.isdir(d) else cwd
     return cwd
 
 
