@@ -77,7 +77,7 @@ def test_proof_is_never_a_note(tmp_path):
 
 def test_a_review_finding_rated_medium_or_higher_is_never_a_note(tmp_path):
     for word in ("MEDIUM", "Critical", "P1", "important"):
-        text = "Talos %s finding at export.py:12 has no fix or reply" % word
+        text = "Reviewer %s finding at export.py:12 has no fix or reply" % word
         r, res = _go(tmp_path, [_small(text, kind="review")])
         assert res["blockers"] == ["closable_gap"], word
         assert _kept(res) == ['the judge weighed "%s" as a note, but the review finding '
@@ -85,7 +85,7 @@ def test_a_review_finding_rated_medium_or_higher_is_never_a_note(tmp_path):
 
 
 def test_a_review_nit_can_be_a_note(tmp_path):
-    r, res = _go(tmp_path, [_small("Talos nit at export.py:12: rename tmp", kind="review")])
+    r, res = _go(tmp_path, [_small("Reviewer nit at export.py:12: rename tmp", kind="review")])
     assert r.returncode == 0 and res["status"] == "ready" and _kept(res) == []
 
 
@@ -170,8 +170,8 @@ def test_spent_review_rounds_leave_notes_out_of_the_held_list(tmp_path):
     prev.write_text(json.dumps({"sent_back_gaps": [
         {"id": "g-0000001", "kind": "review", "text": "alpha bravo charlie", "round": 1},
         {"id": "g-0000002", "kind": "review", "text": "delta echo foxtrot", "round": 2}]}))
-    note = _small("Talos nit at export.py:9: rename tmp variable", kind="review")
-    real = _small("Talos finding at export.py:30 has no fix or reply", kind="review",
+    note = _small("Reviewer nit at export.py:9: rename tmp variable", kind="review")
+    real = _small("Reviewer finding at export.py:30 has no fix or reply", kind="review",
                   weight="blocks")
     tr = make_transcript(tmp_path / "t.jsonl", [
         ("user", "Add export.", 0), ("bash", "./export.sh --real", True, "wrote out.csv", 1)])
