@@ -38,7 +38,8 @@ All notable changes to proofgate are documented here. Format follows
   proof gaps when cited proof is missing, errored, or older than the last change, or
   when a `docs`, `tests_only`, or `analysis` change touches production files. Exit
   codes: `0` ready, `1` not yet, `3` needs a person, `2` error. A `ready` verdict
-  writes a receipt with its gaps under `ledger/receipts/ready/`. No hook runs it.
+  writes a receipt with its gaps under `ledger/receipts/ready/`. It runs by hand, and from the
+  `Stop` hook when `ready_gate` is set (see below).
 - **`pg-ready` shows the judge the proof a long record holds.** Each change below
   comes from a judge that marked a claim unverified, or said a check hadn't run,
   while the record held the proof.
