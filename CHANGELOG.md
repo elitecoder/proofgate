@@ -16,8 +16,9 @@ All notable changes to proofgate are documented here. Format follows
   unverified claim is a note too, so `unverified_claim` is no longer a blocker. A
   contradicted claim still blocks, and a claim with an unknown or missing state now
   reads as contradicted. A leftover or fit gap that names unfinished work
-  (uncommitted, unpushed, failing, pending, a conflict) always blocks. Notes stay out of the Gaps block. Every verdict lists its notes, and the log marks
-  each note gap.
+  (uncommitted, unpushed, failing, pending, a conflict) always blocks. Notes stay
+  out of the Gaps block. Every verdict lists its notes, and the log marks each note
+  gap.
 
 ### Added
 
@@ -27,11 +28,11 @@ All notable changes to proofgate are documented here. Format follows
   computed in code. The bar: work may merge with gaps, as long as every gap is
   written down where the reviewer will see it and no claim goes beyond the evidence.
   The judge only reports gaps (proof, leftover, review, fit) and marks each claim
-  supported, unverified, or contradicted; code decides the status from five blockers:
-  a gap that defeats the change's claim, a contradicted claim, an unverified claim, an
-  undocumented gap, or failing checks and conflicts. Contradicted claims, unverified
-  claims, and undocumented gaps are text fixes: they share one step that lists the
-  claims to correct, the claims to cite or reword, and the Gaps block to paste, and
+  supported, unverified, or contradicted; code decides the status from four blockers:
+  a gap that defeats the change's claim, a contradicted claim, an undocumented gap
+  that blocks, or failing checks and conflicts. An unverified claim is a note (see
+  Changed). Contradicted claims and undocumented gaps are text fixes: they share one
+  step that lists the claims to correct and the Gaps block to paste, and
   `text_only` says when that's all that's left. Checks that are only pending don't
   block: the result says `waiting_on_checks`, and no receipt is written until they
   finish. Code adds its own
