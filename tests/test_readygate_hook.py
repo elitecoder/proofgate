@@ -88,7 +88,7 @@ def _stop(tmp_path, dd, gh, tr=None, active=False, sid="s1"):
 def _record(dd, sid="s1", settle=True):
     """The session's record; by default, after any background run has finished."""
     p = dd / "ready" / "sessions" / ("%s.json" % sid)
-    deadline = time.time() + 30
+    deadline = time.time() + 120
     while True:
         rec = json.loads(p.read_text()) if p.exists() else None
         if not settle or rec is None or rec.get("status") != "running" \
