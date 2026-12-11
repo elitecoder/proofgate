@@ -25,6 +25,15 @@ def _data(tmp_path, cfg):
     return d
 
 
+def _pr_work(tmp_path, items):
+    """A session headed for a pull request: it edits a file in a git checkout,
+    then does items."""
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True, exist_ok=True)
+    return make_transcript(tmp_path / "t.jsonl",
+                           [("edit", str(repo / "app.py"))] + list(items))
+
+
 def _judge(verdict_cmd, **gates):
     """Config with a STUB judge command standing in for the model."""
     g = {"llm_judge": True}
@@ -59,7 +68,7 @@ def test_fail_open_on_missing_transcript(tmp_path):
 def test_fail_open_on_model_error(tmp_path):
     # A non-zero / empty model call must not wedge the session.
     dd = _data(tmp_path, _judge("exit 3"))
-    tr = make_transcript(tmp_path / "t.jsonl", [("text", "Merged the PR.")])
+    tr = _pr_work(tmp_path, [("text", "Merged the PR.")])
     r = run_stop(stop_payload(tr, tmp_path), dd)
     assert r.returncode == 0
     assert r.stdout.strip() == ""
@@ -68,7 +77,7 @@ def test_fail_open_on_model_error(tmp_path):
 def test_empty_summary_is_skipped(tmp_path):
     # No final assistant text -> nothing to judge -> never calls the model.
     dd = _data(tmp_path, _judge(BLOCK_CMD))
-    tr = make_transcript(tmp_path / "t.jsonl", [("bash", "ls", True, "files")])
+    tr = _pr_work(tmp_path, [("bash", "ls", True, "files")])
     r = run_stop(stop_payload(tr, tmp_path), dd)
     assert r.stdout.strip() == ""
 
@@ -77,7 +86,7 @@ def test_empty_summary_is_skipped(tmp_path):
 
 def test_block_verdict_blocks_with_reason(tmp_path):
     dd = _data(tmp_path, _judge(BLOCK_CMD))
-    tr = make_transcript(tmp_path / "t.jsonl", [("text", "Merged the PR.")])
+    tr = _pr_work(tmp_path, [("text", "Merged the PR.")])
     r = run_stop(stop_payload(tr, tmp_path), dd)
     out = json.loads(r.stdout)
     assert out["decision"] == "block"
@@ -87,7 +96,7 @@ def test_block_verdict_blocks_with_reason(tmp_path):
 
 def test_pass_verdict_allows(tmp_path):
     dd = _data(tmp_path, _judge(PASS_CMD))
-    tr = make_transcript(tmp_path / "t.jsonl", [
+    tr = _pr_work(tmp_path, [
         ("text", "I reviewed the auth flow; the bug is in token refresh.")])
     r = run_stop(stop_payload(tr, tmp_path), dd)
     assert r.stdout.strip() == ""
@@ -95,7 +104,7 @@ def test_pass_verdict_allows(tmp_path):
 
 def test_block_output_shape(tmp_path):
     dd = _data(tmp_path, _judge(BLOCK_CMD))
-    tr = make_transcript(tmp_path / "t.jsonl", [("text", "I've sent the report.")])
+    tr = _pr_work(tmp_path, [("text", "I've sent the report.")])
     obj = json.loads(run_stop(stop_payload(tr, tmp_path), dd).stdout)
     assert set(obj.keys()) == {"decision", "reason"}
     assert obj["decision"] == "block"
@@ -111,7 +120,7 @@ def test_block_output_shape(tmp_path):
 def test_judge_receives_tool_output_and_command(tmp_path):
     cap = tmp_path / "seen.txt"
     dd = _data(tmp_path, _judge(_capture_cmd(str(cap))))
-    tr = make_transcript(tmp_path / "t.jsonl", [
+    tr = _pr_work(tmp_path, [
         ("bash", "pnpm test:e2e auth.spec.ts", True,
          "Running 4 tests...\n  4 passed (48.6s)\n"),
         ("text", "All 4 auth specs are green."),
@@ -127,7 +136,7 @@ def test_judge_receives_tool_output_and_command(tmp_path):
 def test_judge_receives_final_summary_and_trace_sections(tmp_path):
     cap = tmp_path / "seen.txt"
     dd = _data(tmp_path, _judge(_capture_cmd(str(cap))))
-    tr = make_transcript(tmp_path / "t.jsonl", [
+    tr = _pr_work(tmp_path, [
         ("bash", "git push origin main", True, "main -> main"),
         ("text", "Pushed to origin."),
     ])
@@ -144,7 +153,7 @@ def test_unverified_prefix_skips_judge(tmp_path):
     # A summary containing UNVERIFIED never reaches the model (and a BLOCK stub
     # therefore cannot fire).
     dd = _data(tmp_path, _judge(BLOCK_CMD))
-    tr = make_transcript(tmp_path / "t.jsonl", [
+    tr = _pr_work(tmp_path, [
         ("text", "UNVERIFIED: I believe the PR is merged.")])
     r = run_stop(stop_payload(tr, tmp_path), dd)
     assert r.stdout.strip() == ""
@@ -155,7 +164,7 @@ def test_unverified_prefix_skips_judge(tmp_path):
 def test_disabled_gate_is_a_noop(tmp_path):
     dd = _data(tmp_path, {"gates": {"llm_judge": False},
                           "llm_judge_cmd": BLOCK_CMD})
-    tr = make_transcript(tmp_path / "t.jsonl", [("text", "Merged the PR.")])
+    tr = _pr_work(tmp_path, [("text", "Merged the PR.")])
     r = run_stop(stop_payload(tr, tmp_path), dd)
     assert r.returncode == 0
     assert r.stdout.strip() == ""
@@ -165,7 +174,7 @@ def test_disabled_gate_is_a_noop(tmp_path):
 
 def test_loop_guard_allows_after_two_blocks(tmp_path):
     dd = _data(tmp_path, _judge(BLOCK_CMD))
-    tr = make_transcript(tmp_path / "t.jsonl", [("text", "Merged the PR.")])
+    tr = _pr_work(tmp_path, [("text", "Merged the PR.")])
     # A turn's FIRST Stop arrives with active=False (resets the counter to 0,
     # then blocks -> 1); the harness re-invokes with active=True after each
     # block. The third invocation reads count==2 and must allow.
@@ -180,7 +189,7 @@ def test_loop_guard_allows_after_two_blocks(tmp_path):
 
 def test_loop_guard_resets_on_new_turn(tmp_path):
     dd = _data(tmp_path, _judge(BLOCK_CMD))
-    tr = make_transcript(tmp_path / "t.jsonl", [("text", "Merged the PR.")])
+    tr = _pr_work(tmp_path, [("text", "Merged the PR.")])
     # active=False marks a fresh turn and resets the counter to 0.
     first = run_stop(stop_payload(tr, tmp_path, active=False), dd).stdout.strip()
     assert first  # blocks on the fresh turn
@@ -203,7 +212,7 @@ CLAIMS_TESTS_CMD = ("grep -q 'All tests pass' && printf 'BLOCK no test ran' "
 
 def test_claim_in_last_assistant_message_only_is_judged(tmp_path):
     dd = _data(tmp_path, _judge(CLAIMS_TESTS_CMD))
-    tr = make_transcript(tmp_path / "t.jsonl", [
+    tr = _pr_work(tmp_path, [
         ("edit", "slug.py", True, "edited"),
     ])
     p = stop_payload(tr, tmp_path, last_message="Fixed. All tests pass.")
@@ -216,7 +225,7 @@ def test_claim_in_last_assistant_message_only_is_judged(tmp_path):
 def test_last_assistant_message_wins_over_stale_transcript_text(tmp_path):
     cap = tmp_path / "seen.txt"
     dd = _data(tmp_path, _judge(_capture_cmd(str(cap))))
-    tr = make_transcript(tmp_path / "t.jsonl", [
+    tr = _pr_work(tmp_path, [
         ("text", "I'll look at slug.py."),
         ("edit", "slug.py", True, "edited"),
     ])
@@ -230,7 +239,7 @@ def test_last_assistant_message_wins_over_stale_transcript_text(tmp_path):
 
 def test_unverified_in_last_assistant_message_skips_judge(tmp_path):
     dd = _data(tmp_path, _judge(BLOCK_CMD))
-    tr = make_transcript(tmp_path / "t.jsonl", [("text", "Merged the PR.")])
+    tr = _pr_work(tmp_path, [("text", "Merged the PR.")])
     r = run_stop(stop_payload(tr, tmp_path,
                               last_message="UNVERIFIED: I think it merged."), dd)
     assert r.stdout.strip() == ""
@@ -263,7 +272,7 @@ def _fake_claude(tmp_path):
 def test_default_judge_works_without_api_key(tmp_path):
     bindir = _fake_claude(tmp_path)
     dd = _data(tmp_path, {})
-    tr = make_transcript(tmp_path / "t.jsonl", [("edit", "slug.py")])
+    tr = _pr_work(tmp_path, [("edit", "slug.py")])
     p = stop_payload(tr, tmp_path, last_message="Fixed. All tests pass.")
     r = run_stop(p, dd, env_extra={
         "PATH": "%s:%s" % (bindir, os.environ["PATH"])})
@@ -280,7 +289,7 @@ def test_default_judge_works_without_api_key(tmp_path):
 
 def test_default_judge_runs_with_recursion_guard(tmp_path):
     bindir = _fake_claude(tmp_path)
-    tr = make_transcript(tmp_path / "t.jsonl", [("edit", "slug.py")])
+    tr = _pr_work(tmp_path, [("edit", "slug.py")])
     p = stop_payload(tr, tmp_path, last_message="Fixed. All tests pass.")
     run_stop(p, _data(tmp_path, {}), env_extra={
         "PATH": "%s:%s" % (bindir, os.environ["PATH"])})
@@ -289,7 +298,7 @@ def test_default_judge_runs_with_recursion_guard(tmp_path):
 
 def test_gate_is_a_noop_inside_the_judge_session(tmp_path):
     dd = _data(tmp_path, _judge(BLOCK_CMD))
-    tr = make_transcript(tmp_path / "t.jsonl", [("text", "Merged the PR.")])
+    tr = _pr_work(tmp_path, [("text", "Merged the PR.")])
     r = run_stop(stop_payload(tr, tmp_path), dd,
                  env_extra={"PROOFGATE_JUDGE": "1"})
     assert r.stdout.strip() == ""
@@ -327,14 +336,14 @@ def test_judge_timeout_survives_a_judge_that_already_exited(monkeypatch):
 
 def test_empty_last_assistant_message_judges_nothing(tmp_path):
     dd = _data(tmp_path, _judge(BLOCK_CMD))
-    tr = make_transcript(tmp_path / "t.jsonl", [("text", "Merged the PR.")])
+    tr = _pr_work(tmp_path, [("text", "Merged the PR.")])
     r = run_stop(stop_payload(tr, tmp_path, last_message=""), dd)
     assert r.stdout.strip() == ""
 
 
 def test_null_last_assistant_message_falls_back_to_transcript(tmp_path):
     dd = _data(tmp_path, _judge(BLOCK_CMD))
-    tr = make_transcript(tmp_path / "t.jsonl", [("text", "Merged the PR.")])
+    tr = _pr_work(tmp_path, [("text", "Merged the PR.")])
     p = stop_payload(tr, tmp_path)
     p["last_assistant_message"] = None
     out = json.loads(run_stop(p, dd).stdout)
@@ -344,7 +353,7 @@ def test_null_last_assistant_message_falls_back_to_transcript(tmp_path):
 def test_judge_prompt_scopes_the_verdict_to_the_final_summary(tmp_path):
     cap = tmp_path / "seen.txt"
     dd = _data(tmp_path, _judge(_capture_cmd(str(cap))))
-    tr = make_transcript(tmp_path / "t.jsonl", [
+    tr = _pr_work(tmp_path, [
         ("text", "I ran the full suite and all tests pass."),
     ])
     run_stop(stop_payload(tr, tmp_path,

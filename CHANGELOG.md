@@ -6,6 +6,228 @@ All notable changes to proofgate are documented here. Format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **The `Stop` hook gates only work headed for a pull request.** Before the claims
+  check or the ready step, the hook reads the session's record and its helpers'
+  records. Unless one shows an edit inside a git checkout, or a Bash call to
+  `git commit`, `git push`, `gh pr create`, or `gh pr merge`, the hook stops there,
+  with no model, `git`, or `gh` call. A command that only mentions one doesn't count.
+  A background `claude -p` call, a chat, or an ops session that only reads, runs
+  commands, or calls APIs now stops in about 75 ms instead of about 1.8 seconds, and
+  no longer starts the claims judge. A session that edits a checkout, commits, pushes,
+  or opens or merges a pull request is gated as before. So the claims check no longer
+  reads a send or deploy claim from a session that does none of those.
+  `pg_common.pr_bound` makes the decision.
+- **`pg-ready`: small items and unverified claims are notes.** The judge weighs each
+  gap `blocks` or `note`. A note (wording, an outdated comment or name, an unmeasured
+  assumption, a low or nit review finding) holds nothing: it isn't work, and it
+  needn't be written down. Code keeps proof gaps, holes in the fix, unenforced rules,
+  and review findings rated medium or higher at `blocks`; a missing weight blocks. An
+  unverified claim is a note too, so `unverified_claim` is no longer a blocker. A
+  contradicted claim still blocks, and a claim with an unknown or missing state now
+  reads as contradicted. A leftover or fit gap that names unfinished work
+  (uncommitted, unpushed, failing, pending, a conflict) always blocks. Notes stay
+  out of the Gaps block. Every verdict lists its notes, and the log marks each note
+  gap.
+
+### Added
+
+- **`pg-ready`, a standalone ready check.** It reads a session transcript, and
+  optionally a PR, artifact directories, and your standing rules (`--rules`), and
+  shows a judge (opus by default) the change itself, numbered evidence, and facts
+  computed in code. The bar: work may merge with gaps, as long as every gap is
+  written down where the reviewer will see it and no claim goes beyond the evidence.
+  The judge only reports gaps (proof, leftover, review, fit) and marks each claim
+  supported, unverified, or contradicted; code decides the status from four blockers:
+  a gap that defeats the change's claim, a contradicted claim, an undocumented gap
+  that blocks, or failing checks and conflicts. An unverified claim is a note (see
+  Changed). Contradicted claims and undocumented gaps are text fixes: they share one
+  step that lists the claims to correct and the Gaps block to paste, and
+  `text_only` says when that's all that's left. Checks that are only pending don't
+  block: the result says `waiting_on_checks`, and no receipt is written until they
+  finish. Code adds its own
+  proof gaps when cited proof is missing, errored, or older than the last change, or
+  when a `docs`, `tests_only`, or `analysis` change touches production files. Exit
+  codes: `0` ready, `1` not yet, `3` needs a person, `2` error. A `ready` verdict
+  writes a receipt with its gaps under `ledger/receipts/ready/`. It runs by hand, and from the
+  `Stop` hook when `ready_gate` is set (see below).
+- **`pg-ready` shows the judge the proof a long record holds.** Each change below
+  comes from a judge that marked a claim unverified, or said a check hadn't run,
+  while the record held the proof.
+  - The evidence budget (`--max-chars`) defaults to 400,000 characters instead of
+    150,000. Over the budget, the check keeps first the items that carry the PR text's
+    own specifics (numbers of three or more digits, commit ids, file paths, test
+    names, and quoted strings from the PR and the last message), then reads of a
+    run's output file over the command that started the run. An item too big for the
+    room left no longer stops smaller ones from going in. The evidence opens with a
+    `[THE RECORD IS CUT: ...]` line that names the ids left out.
+  - A background agent's result that arrives without a tool-use id now attaches to
+    its launch by task id.
+  - The PR body goes in whole up to GitHub's 65,536-character limit, instead of its
+    first 7,200 and last 4,800 characters.
+  - Inline review comments now reach the judge. Reviews, inline review comments,
+    and comments go in newest first, up to 30 of each and 6,000 characters each,
+    instead of 1,500, with a note for anything cut. The judge quotes a reviewer's own
+    severity word and never assigns one.
+  - Each check in the facts carries its description or summary text, up to 600
+    characters.
+  - The judge marks a claim unverified only when no evidence item shows it, and when
+    the record was cut, it says so instead of saying the thing didn't happen.
+- `pg-ready --as-of` reads the PR body and title as they stood at that time, from
+  the PR's edit history and rename events, instead of today's text. The facts
+  record where each came from (`as_of_body_source`, `as_of_title_source`). When the
+  text can't be recovered, the check keeps today's text, says why in
+  `as_of_text_error`, and tells the judge to mark a claim about later work
+  unverified, never contradicted.
+- `pg-ready` reads each helper's own record from the `subagents` folder beside the
+  transcript (or `--helpers-dir`), following helpers of helpers three levels deep.
+  A helper's run-like calls and its reads of run output become evidence items
+  marked `HELPER RUN`, and the evidence says whose records weren't found. An
+  agent's returned text is now kept to 6,000 characters instead of 2,500.
+- A read of the output file that a background run prints now counts as that run's
+  output when the evidence budget is tight.
+- The judge counts a successful check on the head commit as support for a claim
+  that a suite, lint, or build passes, when the check names that suite. The facts
+  name that commit in `checks.head`.
+- The ready step judges only an open pull request. A merged or closed one gets a
+  record that says so, with nothing judged or sent back. It also finds a PR a
+  helper opened, from the helpers' records, and a PR the session names when the
+  session or a helper pushed its branch; of the open ones, the latest wins.
+- The ready step in `watch` runs the judge in the background, so a stop returns at
+  once, with one run per session and a newer stop queued behind it. It judges only
+  when something that can change the verdict changed: the PR's head, text, checks,
+  or reviews, or the session's edits, uncommitted work, or runs in the PR's
+  checkout. In `on`, a turn that's a conversation isn't sent back. The record gains
+  `cwd`, `pr_title`, and a one-line `summary`, and `pg-ready --status` lists the
+  records.
+- **The `Stop` hook can run the ready check.** A new `ready_gate` setting (`off` by
+  default, `watch`, or `on`) runs `pg-ready` on the session's pull request at each
+  stop, skips when nothing changed, and writes a versioned record per session under
+  `ready/` in the data directory, with a pointer per PR. `on` sends the session back
+  for work it can do, sends it back once per head commit to wait on running checks,
+  and stops at 6 send-backs a session or the shared per-turn cap. Any error lets the
+  session stop. The `Stop` hook's timeout is now 480 seconds.
+- **The `Stop` hook's ready step reads a repository's rules.** It passes the judge
+  the files that `ready_rules` in `config.json` lists for the PR's `owner/repo` and
+  for `*`, and `.proofgate/ready-rules.md` in the PR's checkout. The record lists
+  them in `rules_files`.
+- Three findings that rest on the judge's own reading are now notes: no Intent
+  block, an Intent block written after the work started, and proof that cites only
+  other work in the session. A note is listed and holds nothing, because the
+  session has nothing to fix or write. `pg-ready` no longer tells a session to add
+  an Intent block.
+- A session's Intent block that names another repository isn't read as this PR's
+  intent (`intent_other_target` in the facts).
+- Proof that cites other work in the session beside this PR's own evidence no
+  longer adds a gap. The gap stays for proof that rests only on other work.
+- The ready step starts each turn's block count at zero when the claims check is
+  off. A count left by an earlier turn no longer ends the send-backs early.
+- **The judge keeps a log for each session.** Every verdict and everything a hook
+  does with one adds a line to `ready/log/<session id>.jsonl`: what the session was
+  told, the gaps that closed, stayed open, or are new since the last verdict, what
+  the person typed since, and the last verdict before the PR merged or closed.
+  `pg-ready --log` prints it.
+- **The judge starts as soon as the PR opens.** A `PostToolUse` hook
+  (`scripts/ready-gate/opened-gate.sh`) starts the judge in the background after
+  `gh pr create`, and after `git push` while the session has an open PR. In `on`,
+  the session gets the judge's steps after its next command, when the PR's head and
+  text are still the ones judged. A `Stop` waits for an early run that is still
+  going and hands its verdict over without judging again.
+- **A merge gate for repositories where sessions merge their own PRs.** With
+  `"merge_gate": "on"` for a repository under `ready_repos` in `config.json`, a
+  `PreToolUse` hook (`scripts/ready-gate/merge-gate.sh`) judges the PR when the
+  session runs `gh pr merge` on it. The merge goes on when the verdict is ready and
+  no check is still running; otherwise the call is denied with the next step. A
+  prompt from the person, after the verdict, that tells the session to merge lets it
+  through. It shares the session's record and send-back count with the `Stop` step,
+  and any error lets the merge go on.
+- **A repository can say its PRs merge without a review.** With `"reviews": "none"`
+  under `ready_repos`, a missing review isn't a gap, and the ready step doesn't wait
+  for one after a push. Findings from a review that ran still need a fix or an answer.
+- **The ready step judges only the session's own PR.** The PR on the checkout's
+  branch counts when the session or a helper opened it, pushed its head branch, or
+  edited one of its files. A command that only mentions `gh pr create` or `git
+  push` no longer counts as opening or pushing one.
+- **Fix first, write down second.** Each gap now says whether the session can close
+  it now (`closable`). Such a gap raises `closable_gap`, which comes before any text
+  fix, until the session has been sent back for it once. `pg-ready --previous
+  <verdict or record>` tells the judge that attempt was made. After two send-backs
+  that carried review work, a new review gap only has to be written down, so a
+  review of each new commit can't repeat without end.
+- A declined hole that is written in the PR with a ticket or revisit trigger, and
+  that no PR claim contradicts, merges as a written gap without the person.
+  `hole_needs_person` is raised only for a hole that isn't on record or that a claim
+  still contradicts.
+- `pg-ready` takes the intent only from the session's own statement: the main
+  session's text, edits, or command output, not a helper's record, a test run, or a
+  temp or scratch path. Of those, the last block before the first edit to the work
+  wins, else the first after it.
+- With a PR given, `pg-ready` marks the evidence that concerns that PR (`IN PR`,
+  `pr_scope`) and judges the PR's work only. Proof, a user check, or a supported
+  claim that rests only on other work in the session doesn't count for the PR, and
+  the judge names the other work in `other_work`.
+- `pg-ready` finds an Intent block that a command printed, in the session or a
+  helper, and records `intent_source: tool_output`. The last filled block on the
+  record wins, whatever wrote it. A command that only reads something back (a file
+  viewer, `gh pr view`, `git show`) doesn't count, so printing an old PR body can't
+  pass for this session's intent.
+- **The judge asks what enforces each rule.** For a change that adds or changes a
+  rule, the judge lists it with what enforces it (`code`, `instruction`, or
+  `nothing`) and the simplest bypass. A rule that no code enforces gets a gap in
+  plain words, and code makes that gap defeat the change's claim when the goal or a
+  claim says the rule always, never, or every time holds. `code` without evidence
+  reads as `instruction`. The list is in the verdict, the signal, and the receipt.
+- **Code checks the Intent block, not the session's word.** The facts gain
+  `intent_timing` (`before_work`, `after_work`, `no_work_seen`, or `none`) with
+  where the block and the first edit to a file under work appear, by the session or
+  a helper. A block written after the work started reads as `Confirmed: assumed`
+  and adds a `fit` gap. `Confirmed: yes` counts only when a person's message follows
+  the block; a block only in the PR text reads as `assumed`. When the PR's block
+  and the session's differ in Goal or Target, `intent_mismatch` records both and a
+  `fit` gap quotes them. The verified state shows in the prompt, the signal, and
+  the receipt, and the `/intent` skill says to write the block before the first
+  edit.
+- **Every verdict pins the user check.** The judge reports `user_check`: what a
+  person using the change expects, what was actually run, whether they match
+  (`yes`, `partly`, or `no`), and the run that's missing. When they don't match
+  and the judge lists no such gap, code adds a proof gap that says all three in
+  plain words. A `yes` with proof below the level the kind needs reads as
+  `partly`. The user check is in the verdict, the signal, and the receipt, and the
+  `/intent` and `/repro-test` skills say how it's read.
+- `pg-ready` no longer tells the judge that a helper's returned report is
+  narration, no longer lists helpers whose record wasn't found in the prompt, and
+  no longer says that a check that doesn't name a suite can't support a claim.
+  Those lines made the judge mark claims unverified that it used to accept. A
+  helper's own run output and a named, successful check still count as evidence,
+  and a claim the judge lists twice counts once, in its worst state.
+- **A known hole in the fix goes to a person.** For each gap that defeats the
+  change's claim, the judge reports `decision` (`none`, `declined`, or `accepted`),
+  `decision_reason`, and `decision_evidence`. `none` blocks as `defeating_gap`, and
+  the step now says to fix it or say in the PR why it's left. `declined` adds the
+  `hole_needs_person` blocker and a question that code writes from the gap and the
+  reason; the status is `needs_you` once nothing the agent can clear is left. An
+  `accepted` hole doesn't block as a hole; it must be written in the Gaps block
+  with `Accepted: <who>, <date>.` before `Revisit:`. `pg-gaps list` and `digest`
+  show accepted gaps, and `/defer` says how to record one.
+- `pg-ready --gaps-block` prints a Gaps block with a stable id per gap, ready to paste
+  into the PR. Nothing writes to a PR for you.
+- **`pg-gaps`, so gaps stop getting lost.** It reads Gaps blocks back from merged PRs:
+  `list` shows open or closed gaps oldest first, `digest` counts open gaps by kind and
+  age, and `parse` reads a block from a file. A gap closes when its line is checked or
+  a later PR carries a close line for its id.
+- `--as-of <time>` judges a PR as it stood at a past moment: commits, reviews,
+  comments, check runs, and the diff as of that time, with the merge state treated as
+  unknown rather than as a conflict.
+- `/defer` refuses to defer an item that means the change doesn't do what it says,
+  and adds a deferred item to the PR's Gaps block when there's a PR.
+- **A stated intent, written before the work.** The new `/intent` skill writes an
+  Intent block (goal, smallest change, out of scope, target, confirmed) into the first
+  reply and the PR text, and `pg-ready --intent-template` prints an empty one.
+  `pg-ready` reads the block from the PR body or the transcript, shows it to the judge,
+  and the judge rates fit against it. A PR with no block anywhere gets a text-only
+  `fit` gap that asks for one.
+
 ## [0.3.2] - 2026-11-07
 
 ### Fixed

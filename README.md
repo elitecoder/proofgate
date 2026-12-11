@@ -147,7 +147,7 @@ parts that run on every prompt.
 
 | Component | Type | What it does |
 |---|---|---|
-| verify-gate | `Stop` hook | A model reads the transcript and blocks an unsupported push, send, test-pass, or deploy claim. Blocks at most twice per turn; `UNVERIFIED` skips it; fails open. |
+| verify-gate | `Stop` hook | A model reads the transcript and blocks an unsupported push, send, test-pass, or deploy claim. Runs only for work headed for a pull request. Blocks at most twice per turn; `UNVERIFIED` skips it; fails open. |
 | gatekeeper | `PreToolUse` hook | Matches command heads against the shipped rules plus your `rules.local.tsv`, and answers deny, ask, or require-token. |
 | pg-grant | CLI | Mints a single-use, 15-minute override token for a `require-token` rule. Refuses to run without a TTY. |
 | turn-context | `UserPromptSubmit` hook | Adds a UTC timestamp and a 4-line card to every prompt (about 30 tokens). Direct orders (0.4% of corpus prompts) get an authority card; pushback (0.1%) gets a re-verify card. |
@@ -155,8 +155,11 @@ parts that run on every prompt.
 | scope-budget | `PostToolUse` hook | Blocks once when the repo crosses 50, then 150, dirty files, and asks for a one-line scope inventory. |
 | agent-file-lint | `PostToolUse` hook | Bounces rationale prose and lines over 250 characters in `CLAUDE.md`, `AGENTS.md`, `SKILL.md`, and other agent-facing files. |
 | `/codify` | skill | Turns your correction into a gatekeeper rule, then self-tests it against a must-catch command and a near-miss. |
+| `/intent` | skill | Before any change, writes an Intent block (goal, smallest change, out of scope, target, confirmed) into the first reply and the PR text. `pg-ready` judges fit against it. |
 | `/defer` | skill | Records "later" as a DEFERRALS.md line with a concrete trigger, plus a GitHub issue when `gh` works. |
 | `/repro-test` | skill | Failing reproduction first, then the fix, a green run, and a `prove` receipt. Model-followed, not a hook. |
+| pg-ready | CLI | Asks a judge for the gaps and claims in a session's work, then decides in code whether it's merge-ready: gaps may merge when they're written down. Prints a Gaps block to paste into the PR. Runs by hand, or at each stop when `ready_gate` is on. |
+| pg-gaps | CLI | Reads the Gaps blocks in merged pull requests and lists, or summarizes, every gap that's still open, oldest first. |
 | prove, prove-cov | CLI | Record a receipt when a command exits 0 with output; `prove-cov` also records which files executed lines. Their output lands in the transcript the judge reads. |
 | `/reliability-audit` | skill | Mines your local transcripts, clusters your failure modes, and measures candidate rules against your own commands. |
 
@@ -181,9 +184,42 @@ Your own gatekeeper rules go in `rules.local.tsv` in the same directory. To turn
 the `Stop` gate, set `"llm_judge": false`. To turn off the scope budget, set
 `scope_budget` or `PROOFGATE_SCOPE_BUDGET` to `0`; the environment variable wins over
 the file. `turn-context` and `agent-file-lint` have no switch.
+
+To have the `Stop` hook judge the session's pull request, set `"ready_gate"`:
+
+- `"off"` (the default): nothing changes.
+- `"watch"`: judge in the background when something that can change the verdict
+  changed, write a record under `ready/` in the data directory, and let the session
+  stop at once. `pg-ready --status` lists the records.
+- `"on"`: also send the session back when the work isn't done and the rest is its to
+  do, such as a real run, a fix, or a text change. A session is sent back at most 6
+  times, a turn that's a conversation isn't sent back, and any error lets it stop.
 [configuration.md](docs/configuration.md) covers every key, the shipped rules, and
 override tokens. To write a rule, see the
 [rules.tsv schema](docs/architecture.md#rulestsv-schema).
+
+The hooks keep a log for each session: every verdict, what the session was told,
+which gaps closed or appeared since the last verdict, what the person typed in
+between, and how the pull request ended. `pg-ready --log` prints it.
+
+To get the judge's steps while the session still works, register
+`scripts/ready-gate/opened-gate.sh` as a `PostToolUse` hook on `Bash`. The judge then
+starts in the background as soon as the session opens a pull request or pushes to
+one, and hands over its steps after the session's next command.
+
+For a repository where sessions merge their own pull requests (`gh pr merge`, with
+or without `--admin`), turn on the merge gate. It judges at the merge command and
+holds the merge until the verdict is ready and no check is still running:
+`"ready_repos": {"owner/repo": {"merge_gate": "on", "reviews": "none"}}`.
+`"reviews": "none"` says pull requests there merge without a review, so a missing
+review isn't a gap. Register `scripts/ready-gate/merge-gate.sh` as a `PreToolUse`
+hook on `Bash` with a `timeout` of 480 seconds. With a shorter timeout, a fresh
+judge call can run past it, and the merge goes through unjudged.
+
+To give the judge a repository's standing rules, commit them to
+`.proofgate/ready-rules.md` in that repository, or list files in `config.json`:
+`"ready_rules": {"owner/repo": ["/path/to/rules.md"], "*": ["/path/to/all.md"]}`.
+A testing rule counts toward proof, and a scope or target rule counts toward fit.
 
 ## Uninstall
 

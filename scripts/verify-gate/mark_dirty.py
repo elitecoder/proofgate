@@ -9,7 +9,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pg_common as pg
 
-EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+EDIT_TOOLS = pg.EDIT_TOOLS
 RECORDED = {"git_commit", "push", "send", "test_run", "deferral_artifact"}
 
 

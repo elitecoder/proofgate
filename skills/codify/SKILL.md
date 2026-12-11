@@ -69,6 +69,8 @@ Not mechanically enforceable → it does not go in the gate. Append to the proje
 - <YYYY-MM-DD>: <imperative rule, one line>
 ```
 
+A rule in prose is a reminder, not enforcement. `pg-ready` lists every rule a change adds with what enforces it, and when only an instruction does, it adds a gap, which blocks the change when its goal or a claim says the rule always holds.
+
 Tell the user explicitly: "This rule is not mechanically enforceable, so it went to CLAUDE.md as prose the harness injects each session. Prose decays — re-run /proofgate:codify if a mechanical version becomes possible."
 
 ## 7. Report

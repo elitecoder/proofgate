@@ -27,6 +27,8 @@ must check state, not vocabulary.
 **proofgate piece.** verify-gate (`Stop` hook): an LLM reads the session transcript — the
 tool calls and their real outputs — and blocks the stop only when the summary asserts a
 specific external-effect action the transcript does not support, naming the discrepancy.
+It reads only sessions whose work is headed for a pull request: an edit inside a git
+checkout, or a commit, push, `gh pr create`, or `gh pr merge` in the session or a helper.
 
 ### 2. The unpushed push
 
@@ -52,7 +54,9 @@ completes after the first one.
 
 **proofgate piece.** verify-gate: the judge looks in the transcript for a send-class
 command (`curl`, `mail`, `gh pr comment`, …) before accepting a "sent"/"posted" claim.
-No send command in the trace, no stop.
+No send command in the trace, no stop. Honest limit: a session that never edits a
+checkout or commits, pushes, opens, or merges isn't checked, so an unsent send in an
+ops-only session gets through.
 
 ---
 
@@ -231,10 +235,16 @@ deferred item is never seen again — until it resurfaces as an incident.
 **Why.** Deferrals live only in the narrative, and narratives get compacted. There is no
 queue unless something maintains one.
 
-**proofgate piece.** the `/defer` skill plus verify-gate: a deferral becomes a durable
-artifact — a DEFERRALS.md line with a concrete trigger condition, and a GitHub issue
-when possible. The Stop gate blocks a session that ends on deferral language with no
-such artifact created in the session.
+**proofgate piece.** the `/defer` skill, `pg-ready`, and `pg-gaps`. `/defer` turns a
+deferral into a durable artifact: a DEFERRALS.md line with a concrete trigger
+condition, a GitHub issue when possible, and a line in the pull request's Gaps block
+when there is one. `pg-ready` holds back work whose gaps aren't written down and
+prints the Gaps block to paste, and `pg-gaps` lists the gaps that merged and are
+still open. The Stop gate doesn't police deferrals: it blocks only unsupported push,
+send, test-pass, and deploy claims. `/defer` is model-followed. `pg-ready` runs when you run
+it, or at each stop when `ready_gate` is `watch` or `on`; in `on` mode it sends the
+session back for a gap it can close before it lets the session write the gap down.
+It fails open, so it's help for the session, not an enforcement gate.
 
 ---
 

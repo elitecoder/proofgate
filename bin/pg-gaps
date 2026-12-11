@@ -1,0 +1,6 @@
+#!/bin/sh
+# proofgate pg-gaps: read the Gaps blocks in merged pull requests.
+# Exit codes: 0 ok, 2 error (bad input or a gh failure).
+command -v python3 >/dev/null 2>&1 || { echo "pg-gaps: python3 not found" >&2; exit 2; }
+dir=$(dirname -- "$0") || exit 2
+exec python3 "$dir/../scripts/ready-gate/gaps.py" "$@"

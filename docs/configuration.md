@@ -16,6 +16,8 @@ in it survives plugin updates.
     "llm_judge": true
   },
   "llm_judge_cmd": "claude -p --model haiku --setting-sources '' --strict-mcp-config --no-session-persistence --disable-slash-commands --tools ''",
+  "ready_judge_cmd": "claude -p --model opus --setting-sources '' --strict-mcp-config --no-session-persistence --disable-slash-commands --tools ''",
+  "ready_gate": "off",
   "notify_heads": ["notify-send", "terminal-notifier"],
   "notify_window_seconds": 300,
   "scope_budget": [50, 150]
@@ -29,6 +31,15 @@ release still loads.
 
 The Stop gate is an LLM judge, and `gates.llm_judge` is its only switch. It's on by
 default; set it to `false` to turn the gate off entirely.
+
+The gate, and the ready step below, run only when the session's work is headed for a
+pull request: the session's record, or one of its helpers' records, shows an edit
+inside a git checkout, or a Bash call to `git commit`, `git push`, `gh pr create`, or
+`gh pr merge`. A command that only mentions one doesn't count. Any other session,
+such as a background `claude -p` call, a chat, or an ops session that only reads, runs
+commands, or calls APIs, stops without a model, `git`, or `gh` call. So the gate
+doesn't check a claim in a session that never edits a checkout or commits, pushes,
+opens, or merges.
 
 When the agent tries to end a turn, the gate renders the session transcript: every
 tool call and its real output (a test runner's `4 passed`, a `git push`'s output,
@@ -81,6 +92,63 @@ Other behavior to know:
   `git_commit`, and `test_run` recorded after each command) goes to the judge too,
   so an action from a turn that compaction trimmed out of the transcript still
   counts. The ledger never decides a verdict on its own.
+
+## The ready check (pg-ready)
+
+`pg-ready` is a command you run yourself, and the `Stop` hook runs it too when you set
+`ready_gate`:
+
+- `off` (the default): the hook doesn't run it, and behaves as it always has.
+- `watch`: at each stop where something that can change the verdict changed, the
+  hook starts the judge in the background and returns at once. The judge writes a
+  record under `ready/` in the data directory when it's done. It never keeps the
+  session going.
+- `on`: the hook judges before the session stops, and when the work isn't done and
+  the rest is the agent's to do, it sends the session back with the next step, at
+  most 6 times a session. It doesn't send back a turn that's a conversation, such
+  as a question and its answer.
+
+Run `pg-ready --status` to see the latest record for each session.
+
+See [the ready step](architecture.md#the-ready-step-in-the-stop-hook) for how it
+finds the PR, the caps, and the record's schema. `ready_judge_cmd` is the
+shell command it pipes its prompt into. The `--judge-cmd` flag wins over this key,
+and with neither set, the check uses the default shown above: opus with your
+normal sign-in and no settings, plugins, MCP servers, slash commands, or tools. The
+same `settings.json` sign-in caveat as the Stop gate applies. Unlike the Stop gate,
+the ready check never passes on a judge failure: an error, a timeout after 240
+seconds, or a reply with no valid JSON verdict exits `2`. The judge only reports gaps
+and claims; code decides the status, so a model that holds work back can't block it
+on its own. `--gaps-block` prints the Gaps block to paste into the pull request, and
+`pg-gaps` reads those blocks back from merged pull requests. Neither has a
+`config.json` key.
+
+To change how much session evidence the judge sees, pass `--max-chars N`. The
+default is 400,000 characters, about 180,000 tokens for the default opus judge,
+which has a 1,000,000-token window. A smaller budget costs less per run; over the
+budget, the check keeps first the items that carry the pull request's own numbers,
+commit ids, paths, test names, and quoted text, and it tells the judge which items
+it left out. The PR body, reviews, inline review comments, and check text have fixed
+limits; see the [ready check](architecture.md#ready-check). There's no `config.json`
+key for the budget.
+
+The check reads the records of the session's helpers from the `subagents` folder
+beside the transcript. To read them from another folder, pass `--helpers-dir <dir>`.
+There's no `config.json` key for it.
+
+To hold the check to your standing rules, such as which branch to target or how to
+test, keep them in plain-text files and pass each with `--rules <file>`. The judge
+treats a broken rule as a failed check. There's no `config.json` key for rules
+files.
+
+To judge a pull request as it stood at a past moment, such as when you replay an old
+session, pass `--as-of <ISO 8601 time>` with `--pr`. The check reads the PR's commits,
+reviews, comments, check runs, diff, body, and title as of that time through `gh`,
+and treats the merge state as unknown. When the body or title at that time can't be
+recovered, the check uses today's text and says so in the facts and the prompt. See the
+[ready check](architecture.md#ready-check) for what it checks, including the
+`analysis` kind, which paths count as production files, and how it shows the judge
+the change itself.
 
 ## The command gatekeeper
 
@@ -172,7 +240,9 @@ turn one off, remove its entry from `hooks/hooks.json` in your checkout.
 
 Every hook fails open. Any internal error exits without output, and the session
 carries on as if proofgate weren't installed. The only deliberate non-zero exit is
-`agent-file-lint`'s exit 2, which is feedback to the agent, not a wedge. A broken
+`agent-file-lint`'s exit 2, which is feedback to the agent, not a wedge. The ready
+step in the `Stop` hook follows the same rule: any error lets the session stop, and
+its record carries the error. A broken
 safety layer must never be the reason a command can't run or a session can't stop.
 
 ## Uninstall

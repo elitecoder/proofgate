@@ -1,4 +1,5 @@
 """Shared helpers for the proofgate verify-gate hooks. Stdlib only."""
+import glob
 import hashlib
 import json
 import os
@@ -266,6 +267,96 @@ def bash_classes(cmd):
     if "DEFERRALS" in (cmd or ""):
         cls.add("deferral_artifact")
     return cls
+
+
+# --- work headed for a pull request ----------------------------------------
+
+EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+PR_CLASSES = {"git_commit", "push"}
+# A record line is parsed only when it names a Bash or edit tool call, and a
+# Bash call only when it holds a word that every PR_CLASSES command holds.
+_TOOL_RE = re.compile(rb'"name":\s*"(Bash|%s)"' % "|".join(sorted(EDIT_TOOLS)).encode())
+_PR_WORDS = ("commit", "push", "create", "merge")
+_PR_BYTES = tuple(w.encode() for w in _PR_WORDS)
+
+
+def helpers_dir(transcript):
+    """Where Claude Code keeps the session's helper records."""
+    return os.path.join(os.path.splitext(transcript)[0], "subagents")
+
+
+def _in_checkout(path, known):
+    """True when a folder above path holds .git. known caches folder answers."""
+    d = os.path.dirname(path)
+    walked = []
+    while d not in known:
+        walked.append(d)
+        if os.path.exists(os.path.join(d, ".git")):
+            known[d] = True
+            break
+        up = os.path.dirname(d)
+        if up == d:
+            known[d] = False
+            break
+        d = up
+    for w in walked:
+        known[w] = known[d]
+    return known[d]
+
+
+def _record_pr_bound(path, cwd, known):
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return False
+    with f:
+        for line in f:
+            if b'"tool_use"' not in line:
+                continue
+            names = {m.group(1) for m in _TOOL_RE.finditer(line)}
+            if not names or (names == {b"Bash"} and not any(w in line for w in _PR_BYTES)):
+                continue
+            try:
+                obj = json.loads(line.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            if not isinstance(obj, dict) or obj.get("type") != "assistant":
+                continue
+            msg = obj.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            for b in content if isinstance(content, list) else ():
+                if not isinstance(b, dict) or b.get("type") != "tool_use":
+                    continue
+                ti = b.get("input") if isinstance(b.get("input"), dict) else {}
+                name = b.get("name")
+                if name == "Bash":
+                    cmd = str(ti.get("command") or "")
+                    if any(w in cmd for w in _PR_WORDS) and bash_classes(cmd) & PR_CLASSES:
+                        return True
+                elif name in EDIT_TOOLS:
+                    p = str(ti.get("file_path") or ti.get("notebook_path")
+                            or ti.get("path") or "")
+                    base = obj.get("cwd") or cwd
+                    if p and not os.path.isabs(p) and base:
+                        p = os.path.join(base, p)
+                    if os.path.isabs(p) and _in_checkout(os.path.normpath(p), known):
+                        return True
+    return False
+
+
+def pr_bound(transcript, cwd=""):
+    """True when the session's work is headed for a pull request: its record, or
+    one of its helpers' records, shows an edit inside a git checkout or a Bash call
+    that commits, pushes, opens, or merges (git commit, git push, gh pr create,
+    gh pr merge). Reads files only: no git or gh call."""
+    if not transcript:
+        return False
+    known = {}
+    for path in [transcript] + sorted(glob.glob(os.path.join(helpers_dir(transcript),
+                                                             "*.jsonl"))):
+        if _record_pr_bound(path, cwd, known):
+            return True
+    return False
 
 
 # --- test-file paths ------------------------------------------------------
