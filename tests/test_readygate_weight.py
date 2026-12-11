@@ -95,6 +95,13 @@ def test_a_minor_review_finding_that_describes_a_failure_can_be_a_note(tmp_path)
     assert r.returncode == 0 and res["status"] == "ready" and _kept(res) == []
 
 
+def test_post_review_comment_or_doc_only_commit_can_be_a_note(tmp_path):
+    assert "touch only comments, docs, markdown, formatting" in rc.READY_PROMPT
+    text = "Commit b2c1fa8 after code review only reworded a JSDoc comment"
+    r, res = _go(tmp_path, [_small(text, kind="review")])
+    assert r.returncode == 0 and res["status"] == "ready" and _kept(res) == []
+
+
 def test_a_gap_that_defeats_the_claim_is_never_a_note(tmp_path):
     r, res = _go(tmp_path, [_small(defeats_claim=True, decision="none")])
     assert res["blockers"][0] == "defeating_gap"
